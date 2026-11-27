@@ -96,6 +96,10 @@ func (w *WARPEndpoint) tunnelsFailed(modes ...string) {
 	})
 }
 
+// detourMASQUEPrior is the score MASQUE counts as behind a detour on a network where it was never
+// tried: many proxy detours carry TCP reliably while dropping UDP.
+const detourMASQUEPrior rating.Score = 1
+
 // orderTunnels returns modes in a weighted random order by their rating on the current network.
 func (w *WARPEndpoint) orderTunnels(modes []string) []string {
 	methods := make([]string, len(modes))
@@ -104,7 +108,16 @@ func (w *WARPEndpoint) orderTunnels(modes []string) []string {
 		methods[i] = tunnelMethod(mode)
 		byMethod[methods[i]] = mode
 	}
-	ordered := w.tunnelBook().OrderMethods(w.tunnelNetwork(), methods, nil)
+	var prior func(method string) rating.Score
+	if masqueIncluded && w.options.Detour != "" {
+		prior = func(method string) rating.Score {
+			if method == tunnelMethod(modeMASQUE) {
+				return detourMASQUEPrior
+			}
+			return 0
+		}
+	}
+	ordered := w.tunnelBook().OrderMethods(w.tunnelNetwork(), methods, prior)
 	result := make([]string, len(ordered))
 	for i, method := range ordered {
 		result[i] = byMethod[method]

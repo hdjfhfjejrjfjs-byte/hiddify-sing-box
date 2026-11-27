@@ -278,3 +278,57 @@ func TestH_WARPWaitsForAWarmingDetourWithoutALimit(t *testing.T) {
 	require.GreaterOrEqual(t, time.Since(started), detourReadyWait)
 	require.Less(t, time.Since(started), time.Second)
 }
+
+// When profile.detour is set and no device is cached yet, obtainProfile waits for profile.detour
+// to become ready before attempting network registration against a cold group/proxy outbound.
+func TestH_WARPEnrollmentWaitsForProfileDetour(t *testing.T) {
+	member := &hStatusDetour{tag: "inner-warp"}
+	member.status.Store(uint32(adapter.StatusSearching))
+	group := &hGroupDetour{tag: "select", selected: member}
+
+	manager := &hDetourManager{outbounds: map[string]adapter.Outbound{
+		group.Tag():  group,
+		member.Tag(): member,
+	}}
+	cache := &hFakeCacheFile{store: map[string]*adapter.SavedBinary{}}
+	ctx := service.ContextWith[adapter.CacheFile](hTestContext(t), cache)
+	ctx = service.ContextWith[adapter.OutboundManager](ctx, manager)
+	ctx = service.ContextWith[adapter.DNSTransportManager](ctx, hNoDNSTransports{})
+	ctx = service.ContextWith[adapter.NetworkManager](ctx, hNoNetwork{})
+	ctx = service.ContextWith[adapter.DNSRouter](ctx, hFixedDNS{})
+
+	options := option.WARPEndpointOptions{
+		Mode:    modeAuto,
+		Profile: option.WARPProfile{Detour: group.Tag()},
+	}
+	options.Detour = group.Tag()
+	options.Server, options.ServerPort = "162.159.192.1", 2408
+	ep := hNewWARP(t, ctx, options)
+
+	var registrations atomic.Int32
+	ep.registerWith = func(kind string) (*warpProfile, error) {
+		registrations.Add(1)
+		return &warpProfile{Kind: kind, ID: "device-" + kind, WireGuard: hWARPConfig(t, hWARPConfigJSON), Created: time.Now()}, nil
+	}
+
+	started := make(chan struct{})
+	go func() {
+		defer close(started)
+		ep.start()
+	}()
+	time.Sleep(4 * detourReadyPoll)
+	require.Zero(t, registrations.Load(), "must not register before profile.detour is ready")
+	require.Zero(t, member.dials())
+	_, err := ep.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddrHostPort("1.1.1.1", 443))
+	require.EqualError(t, err, "WARP is not connected yet, waiting for its detour "+member.tag)
+
+	member.hold.Store(true)
+	member.status.Store(uint32(adapter.StatusReady))
+	expectedKinds := int32(2)
+	if masqueIncluded {
+		expectedKinds = 3
+	}
+	require.Eventually(t, func() bool { return registrations.Load() == expectedKinds }, 3*time.Second, 10*time.Millisecond)
+	require.NoError(t, ep.Close())
+	<-started
+}

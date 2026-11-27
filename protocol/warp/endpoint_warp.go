@@ -141,21 +141,23 @@ func GetWarpProfile(ctx context.Context, profile *option.WARPProfile) (*cloudfla
 	return result, nil
 }
 
-// withWARPAPI calls register with the dialer to reach the WARP API through: profile.detour (a
-// direct connection when unset), then every outbound until one works, the ones that answer their
-// ping first, each awake while it is tried (registerDetours). //H
+// withWARPAPI calls register with the dialer to reach the WARP API through: when profile.detour is
+// set, strictly through that outbound alone (never direct, never other unselected outbounds); when
+// unset, direct first, then every outbound until one works, the ones that answer their ping first,
+// each awake while it is tried (registerDetours). //H
 func withWARPAPI(ctx context.Context, profile *option.WARPProfile, register func(dialer N.Dialer) error) error {
-	var dialer N.Dialer
 	outmanager := service.FromContext[adapter.OutboundManager](ctx)
-	if profile.Detour != "" && outmanager != nil {
-		var ok bool
-		dialer, ok = outmanager.Outbound(profile.Detour)
+	if profile.Detour != "" {
+		if outmanager == nil {
+			return E.New("missing outbound manager")
+		}
+		outbound, ok := outmanager.Outbound(profile.Detour)
 		if !ok {
 			return E.New("outbound detour not found: ", profile.Detour)
 		}
-
+		return registerThrough(outbound, register)
 	}
-	err := register(dialer)
+	err := register(nil)
 	if err == nil {
 		return nil
 	}

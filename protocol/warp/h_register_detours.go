@@ -9,11 +9,11 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-// A device that cannot be registered over its own detour is registered through any outbound
-// that reaches the WARP API (withWARPAPI). With keep top most of the profile's proxies rest:
-// lazy, closed, and put back to rest, which cuts a dial under way, whenever the pick changes. The
-// ones that answer their ping are the likely ways in, so they are tried first, fastest first, and
-// each one is held awake for its attempt (adapter.HeldLazy): created if it rests, never closed
+// A device without profile.detour that cannot be registered directly is registered through any
+// outbound that reaches the WARP API (withWARPAPI). With keep top most of the profile's proxies
+// rest: lazy, closed, and put back to rest, which cuts a dial under way, whenever the pick changes.
+// The ones that answer their ping are the likely ways in, so they are tried first, fastest first,
+// and each one is held awake for its attempt (adapter.HeldLazy): created if it rests, never closed
 // under the registration, and back to rest after it, as for any lazy outbound left idle.
 
 // registerDetours are outbounds in the order to register through: the ones with a ping, by
@@ -62,14 +62,17 @@ func byPing(outbounds []adapter.Outbound, histories map[string]*adapter.URLTestH
 	return ordered
 }
 
-// registerThrough calls register with outbound, held awake meanwhile when it is lazy.
+// registerThrough calls register with outbound, held awake meanwhile when it or a selected member
+// on its TCP path is lazy.
 func registerThrough(outbound adapter.Outbound, register func(dialer N.Dialer) error) error {
-	if lazy, isLazy := outbound.(adapter.HeldLazy); isLazy {
-		_, release, err := lazy.Hold()
-		if err != nil {
-			return err
+	for _, step := range adapter.GroupPath(outbound, N.NetworkTCP) {
+		if lazy, isLazy := step.(adapter.HeldLazy); isLazy {
+			_, release, err := lazy.Hold()
+			if err != nil {
+				return err
+			}
+			defer release()
 		}
-		defer release()
 	}
 	return register(outbound)
 }

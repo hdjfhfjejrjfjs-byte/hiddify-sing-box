@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/hiddify/warpscan"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/wireguard-go/hiddify"
 )
 
@@ -28,10 +30,11 @@ const (
 	// defaultAWGPreset gives the AmneziaWG settings of awg and auto mode without an awg block.
 	defaultAWGPreset = "dns-google"
 
-	// raceTimeout bounds the handshakes of auto mode, and raceAttempts is how many each tunnel
-	// gets: a single lost packet must not lose the race.
-	raceTimeout  = 5 * time.Second
-	raceAttempts = 2
+	// raceTimeout bounds the handshakes of auto mode (detourRaceTimeout when behind a detour), and
+	// raceAttempts is how many each tunnel gets: a single lost packet must not lose the race.
+	raceTimeout       = 5 * time.Second
+	detourRaceTimeout = 8 * time.Second
+	raceAttempts      = 2
 
 	// While the endpoint is not connected, it is checked every healthInterval: after
 	// healthAfter, its device is asked about (at most every profileCheckInterval), and in auto
@@ -109,7 +112,9 @@ type warpSession struct {
 	network *warpscan.NetworkInfo
 	// lastTunnel: auto mode took the tunnel it connected with last, without a race (see
 	// h_last_way.go); guarded by w.mtx
-	lastTunnel bool
+	lastTunnel          bool
+	waitedProfileDetour bool            // profile.detour was waited for in this start; guarded by w.mtx
+	timedOutDetours     map[string]bool // detours whose connecting wait timed out in this start; guarded by w.mtx
 }
 
 // end ends the session; w.mtx is held.
@@ -207,9 +212,9 @@ func (w *WARPEndpoint) start() {
 	if profile == nil || !w.publish(done, func() { w.profile = profile }) {
 		return
 	}
-	// the network, the scanner and the handshakes go through the detour (the devices do not); in
-	// auto mode chooseMode has waited for it already
-	if !w.waitDetour(done) {
+	// the network, the scanner and the handshakes go through the detour; in auto mode chooseMode
+	// has waited for its UDP path already
+	if (w.mode != modeAuto || w.detourNetwork() != N.NetworkUDP) && !w.waitDetour(done) {
 		return
 	}
 	if !w.candidate {
@@ -331,6 +336,9 @@ func (w *WARPEndpoint) obtainProfile(done <-chan struct{}, kind string) *warpPro
 				return profile
 			}
 		}
+	}
+	if !w.waitProfileDetour(done) {
+		return nil
 	}
 	var (
 		profile *warpProfile
@@ -511,14 +519,31 @@ func (w *WARPEndpoint) chooseMode(session *warpSession) string {
 		}
 	}
 	if len(left) > 0 {
-		mode := w.orderTunnels(left)[0]
+		mode := w.fallbackTunnel(left)
 		w.logger.WarnContext(w.ctx, "WARP auto mode: no tunnel answered, using ", mode, " (score ", w.tunnelScore(mode), ")")
 		return mode
 	}
 	w.clearFailedModes() // each was tried: start over
-	mode := w.orderTunnels(modes)[0]
+	mode := w.fallbackTunnel(modes)
 	w.logger.WarnContext(w.ctx, "WARP auto mode: no tunnel connected, starting over with ", mode)
 	return mode
+}
+
+// fallbackTunnel picks the tunnel to try when no probe answered the race: behind a detour, MASQUE
+// comes first while it is among candidates, since a TCP-only detour drops every UDP probe while
+// carrying MASQUE over HTTP/2.
+func (w *WARPEndpoint) fallbackTunnel(candidates []string) string {
+	if masqueIncluded && w.options.Detour != "" && slices.Contains(candidates, modeMASQUE) {
+		return modeMASQUE
+	}
+	return w.orderTunnels(candidates)[0]
+}
+
+func (w *WARPEndpoint) raceDuration() time.Duration {
+	if w.options.Detour != "" {
+		return detourRaceTimeout
+	}
+	return raceTimeout
 }
 
 // tunnelRace is the outcome of raceModes: the handshake time of each tunnel that answered, and
@@ -550,7 +575,7 @@ func (w *WARPEndpoint) pickTunnel(race tunnelRace) string {
 // raceModes makes a handshake with each tunnel at once. A start that ends meanwhile gets no
 // answers and no silent tunnels.
 func (w *WARPEndpoint) raceModes(done <-chan struct{}) tunnelRace {
-	ctx, cancel := context.WithTimeout(w.ctx, raceTimeout)
+	ctx, cancel := context.WithTimeout(w.ctx, w.raceDuration())
 	defer cancel()
 	go func() {
 		select {

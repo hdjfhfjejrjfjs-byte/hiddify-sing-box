@@ -96,7 +96,27 @@ func newStackDevice(options DeviceOptions) (*stackDevice, error) {
 	return tunDevice, nil
 }
 
+func (w *stackDevice) HasIPv4() bool {
+	return w.inet4Address.IsValid()
+}
+
+func (w *stackDevice) HasIPv6() bool {
+	return w.inet6Address.IsValid()
+}
+
+func (w *stackDevice) isClosed() bool {
+	select {
+	case <-w.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (w *stackDevice) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if w.isClosed() {
+		return nil, net.ErrClosed
+	}
 	destination = destination.Unwrap() //H: an IPv4-mapped address is IPv4, not IPv6
 	addr := tcpip.FullAddress{
 		NIC:  tun.DefaultNIC,
@@ -128,12 +148,18 @@ func (w *stackDevice) DialContext(ctx context.Context, network string, destinati
 		defer cancel()
 		tcpConn, err := gonet.DialTCPWithBind(ctx, w.stack, bind, addr, networkProtocol)
 		if err != nil {
+			if w.isClosed() {
+				return nil, net.ErrClosed
+			}
 			return nil, err
 		}
 		return tcpConn, nil
 	case N.NetworkUDP:
 		udpConn, err := gonet.DialUDP(w.stack, &bind, &addr, networkProtocol)
 		if err != nil {
+			if w.isClosed() {
+				return nil, net.ErrClosed
+			}
 			return nil, err
 		}
 		return udpConn, nil
@@ -143,20 +169,32 @@ func (w *stackDevice) DialContext(ctx context.Context, network string, destinati
 }
 
 func (w *stackDevice) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	if w.isClosed() {
+		return nil, net.ErrClosed
+	}
 	destination = destination.Unwrap() //H
 	bind := tcpip.FullAddress{
 		NIC: tun.DefaultNIC,
 	}
 	var networkProtocol tcpip.NetworkProtocolNumber
 	if destination.IsIPv4() {
+		if !w.inet4Address.IsValid() {
+			return nil, E.New("missing IPv4 local address")
+		}
 		networkProtocol = header.IPv4ProtocolNumber
 		bind.Addr = tun.AddressFromAddr(w.inet4Address)
 	} else {
+		if !w.inet6Address.IsValid() {
+			return nil, E.New("missing IPv6 local address")
+		}
 		networkProtocol = header.IPv6ProtocolNumber
 		bind.Addr = tun.AddressFromAddr(w.inet6Address) //H: was the IPv4 address
 	}
 	udpConn, err := gonet.DialUDP(w.stack, &bind, nil, networkProtocol)
 	if err != nil {
+		if w.isClosed() {
+			return nil, net.ErrClosed
+		}
 		return nil, err
 	}
 	return udpConn, nil
@@ -302,6 +340,11 @@ func (ep *wireEndpoint) ParseHeader(ptr *stack.PacketBuffer) bool {
 
 func (ep *wireEndpoint) WritePackets(list stack.PacketBufferList) (int, tcpip.Error) {
 	for _, packetBuffer := range list.AsSlice() {
+		select {
+		case <-ep.done:
+			return 0, &tcpip.ErrClosedForSend{}
+		default:
+		}
 		packetBuffer.IncRef()
 		select {
 		case <-ep.done:

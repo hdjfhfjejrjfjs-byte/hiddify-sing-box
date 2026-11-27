@@ -78,7 +78,7 @@ func (w *WARPEndpoint) switchInner(done <-chan struct{}, reason string) {
 	go candidate.start()
 	ticker := time.NewTicker(switchPoll)
 	defer ticker.Stop()
-	deadline := time.NewTimer(switchWait)
+	deadline := time.NewTimer(autoConfirmWait + w.raceDuration())
 	defer deadline.Stop()
 	for {
 		select {

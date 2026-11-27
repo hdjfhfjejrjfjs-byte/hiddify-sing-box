@@ -2,6 +2,7 @@ package wireguard
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -317,6 +318,124 @@ func (w *Endpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
 	w.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
 
+func (w *Endpoint) addressFamilies() (hasIPv4 bool, hasIPv6 bool) {
+	for _, prefix := range w.localAddresses {
+		unmapped := prefix.Addr().Unmap()
+		if unmapped.Is4() {
+			hasIPv4 = true
+		} else if unmapped.Is6() {
+			hasIPv6 = true
+		}
+	}
+	return
+}
+
+func (w *Endpoint) isClosed() bool {
+	if !w.started.Load() {
+		return true
+	}
+	if w.ctx != nil && w.ctx.Err() != nil {
+		return true
+	}
+	return false
+}
+
+func filterDestinationAddresses(addresses []netip.Addr, fqdn string, hasIPv4 bool, hasIPv6 bool) ([]netip.Addr, error) {
+	filtered := make([]netip.Addr, 0, len(addresses))
+	for _, addr := range addresses {
+		unmapped := addr.Unmap()
+		if unmapped.Is4() && hasIPv4 || unmapped.Is6() && hasIPv6 {
+			filtered = append(filtered, addr)
+		}
+	}
+	if len(filtered) == 0 {
+		if len(addresses) > 0 {
+			return nil, E.New("tunnel has no matching IPv4/IPv6 address family for ", fqdn)
+		}
+		return nil, E.New("no addresses found for ", fqdn)
+	}
+	return filtered, nil
+}
+
+func checkDestinationAddressFamily(addr netip.Addr, hasIPv4 bool, hasIPv6 bool) error {
+	unmapped := addr.Unmap()
+	if unmapped.Is4() && !hasIPv4 {
+		return E.New("missing IPv4 local address")
+	}
+	if unmapped.Is6() && !hasIPv6 {
+		return E.New("missing IPv6 local address")
+	}
+	return nil
+}
+
+func (w *Endpoint) dialSerialAbortOnClose(ctx context.Context, network string, port uint16, destinationAddresses []netip.Addr) (net.Conn, error) {
+	var connErrors []error
+	for _, address := range destinationAddresses {
+		if err := ctx.Err(); err != nil {
+			if len(connErrors) > 0 {
+				return nil, E.Errors(connErrors...)
+			}
+			return nil, err
+		}
+		if w.isClosed() {
+			return nil, net.ErrClosed
+		}
+		conn, err := w.endpoint.DialContext(ctx, network, M.SocksaddrFrom(address, port))
+		if err == nil {
+			return conn, nil
+		}
+		if errors.Is(err, net.ErrClosed) || w.isClosed() {
+			if errors.Is(err, net.ErrClosed) {
+				return nil, err
+			}
+			return nil, net.ErrClosed
+		}
+		if ctx.Err() != nil {
+			if len(connErrors) == 0 {
+				return nil, err
+			}
+			connErrors = append(connErrors, err)
+			return nil, E.Errors(connErrors...)
+		}
+		connErrors = append(connErrors, err)
+	}
+	return nil, E.Errors(connErrors...)
+}
+
+func (w *Endpoint) listenSerialAbortOnClose(ctx context.Context, port uint16, destinationAddresses []netip.Addr) (net.PacketConn, netip.Addr, error) {
+	var connErrors []error
+	for _, address := range destinationAddresses {
+		if err := ctx.Err(); err != nil {
+			if len(connErrors) > 0 {
+				return nil, netip.Addr{}, E.Errors(connErrors...)
+			}
+			return nil, netip.Addr{}, err
+		}
+		if w.isClosed() {
+			return nil, netip.Addr{}, net.ErrClosed
+		}
+		conn, err := w.endpoint.ListenPacket(ctx, M.SocksaddrFrom(address, port))
+		if err == nil {
+			return conn, address, nil
+		}
+		if errors.Is(err, net.ErrClosed) || w.isClosed() {
+			if errors.Is(err, net.ErrClosed) {
+				return nil, netip.Addr{}, err
+			}
+			return nil, netip.Addr{}, net.ErrClosed
+		}
+		if ctx.Err() != nil {
+			if len(connErrors) == 0 {
+				return nil, netip.Addr{}, err
+			}
+			connErrors = append(connErrors, err)
+			return nil, netip.Addr{}, E.Errors(connErrors...)
+		}
+		connErrors = append(connErrors, err)
+	}
+	return nil, netip.Addr{}, E.Errors(connErrors...)
+}
+
 func (w *Endpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	switch network {
 	case N.NetworkTCP:
@@ -327,16 +446,28 @@ func (w *Endpoint) DialContext(ctx context.Context, network string, destination 
 	if !w.started.Load() {
 		return nil, E.New("WireGuard is not ready yet")
 	}
+	hasIPv4, hasIPv6 := w.addressFamilies()
 	if destination.IsDomain() {
 		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
 		if err != nil {
 			return nil, err
 		}
-		return N.DialSerial(ctx, w.endpoint, network, destination, destinationAddresses)
+		filteredAddresses, err := filterDestinationAddresses(destinationAddresses, destination.Fqdn, hasIPv4, hasIPv6)
+		if err != nil {
+			return nil, err
+		}
+		return w.dialSerialAbortOnClose(ctx, network, destination.Port, filteredAddresses)
 	} else if !destination.Addr.IsValid() {
 		return nil, E.New("invalid destination: ", destination)
 	}
-	return w.endpoint.DialContext(ctx, network, destination)
+	if err := checkDestinationAddressFamily(destination.Addr, hasIPv4, hasIPv6); err != nil {
+		return nil, err
+	}
+	conn, err := w.endpoint.DialContext(ctx, network, destination)
+	if err != nil && w.isClosed() {
+		return nil, net.ErrClosed
+	}
+	return conn, err
 }
 
 func (w *Endpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
@@ -344,19 +475,32 @@ func (w *Endpoint) ListenPacketWithDestination(ctx context.Context, destination 
 	if !w.started.Load() {
 		return nil, netip.Addr{}, E.New("WireGuard is not ready yet")
 	}
+	hasIPv4, hasIPv6 := w.addressFamilies()
 	if destination.IsDomain() {
 		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
-		packetConn, destinationAddress, err := N.ListenSerial(ctx, w.endpoint, destination, destinationAddresses)
+		filteredAddresses, err := filterDestinationAddresses(destinationAddresses, destination.Fqdn, hasIPv4, hasIPv6)
+		if err != nil {
+			return nil, netip.Addr{}, err
+		}
+		packetConn, destinationAddress, err := w.listenSerialAbortOnClose(ctx, destination.Port, filteredAddresses)
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
 		return iponly.NewPacketConn(w.logger, packetConn), destinationAddress, nil
 	}
+	if destination.Addr.IsValid() {
+		if err := checkDestinationAddressFamily(destination.Addr, hasIPv4, hasIPv6); err != nil {
+			return nil, netip.Addr{}, err
+		}
+	}
 	packetConn, err := w.endpoint.ListenPacket(ctx, destination)
 	if err != nil {
+		if w.isClosed() {
+			return nil, netip.Addr{}, net.ErrClosed
+		}
 		return nil, netip.Addr{}, err
 	}
 	if destination.IsIP() {

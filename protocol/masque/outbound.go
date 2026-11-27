@@ -2,6 +2,7 @@ package masque
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -368,9 +369,15 @@ func (w *Outbound) currentTunnel() *masque.Tunnel {
 }
 
 func (w *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if w.isClosed() {
+		return nil, net.ErrClosed
+	}
 	tunnel, err := w.initializedTunnel(ctx) //H
 	if err != nil {
 		return nil, err
+	}
+	if tunnel.IsClosed() {
+		return nil, net.ErrClosed
 	}
 	switch network {
 	case N.NetworkTCP:
@@ -383,17 +390,33 @@ func (w *Outbound) DialContext(ctx context.Context, network string, destination 
 		if err != nil {
 			return nil, err
 		}
-		return N.DialSerial(ctx, tunnel, network, destination, destinationAddresses)
+		filteredAddresses, err := filterDestinationAddresses(destinationAddresses, destination.Fqdn, tunnel.HasIPv4(), tunnel.HasIPv6())
+		if err != nil {
+			return nil, err
+		}
+		if err := tunnel.WaitConnected(ctx); err != nil {
+			return nil, err
+		}
+		return w.dialSerialAbortOnClose(ctx, tunnel, network, destination.Port, filteredAddresses)
 	} else if !destination.Addr.IsValid() {
 		return nil, E.New("invalid destination: ", destination)
+	}
+	if err := checkDestinationAddressFamily(destination.Addr, tunnel.HasIPv4(), tunnel.HasIPv6()); err != nil {
+		return nil, err
 	}
 	return tunnel.DialContext(ctx, network, destination)
 }
 
 func (w *Outbound) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
+	if w.isClosed() {
+		return nil, netip.Addr{}, net.ErrClosed
+	}
 	tunnel, err := w.initializedTunnel(ctx) //H
 	if err != nil {
 		return nil, netip.Addr{}, err
+	}
+	if tunnel.IsClosed() {
+		return nil, netip.Addr{}, net.ErrClosed
 	}
 	w.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	if destination.IsDomain() {
@@ -401,11 +424,23 @@ func (w *Outbound) ListenPacketWithDestination(ctx context.Context, destination 
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
-		packetConn, destinationAddress, err := N.ListenSerial(ctx, tunnel, destination, destinationAddresses) //H
-		if err != nil {                                                                                       //H
+		filteredAddresses, err := filterDestinationAddresses(destinationAddresses, destination.Fqdn, tunnel.HasIPv4(), tunnel.HasIPv6())
+		if err != nil {
+			return nil, netip.Addr{}, err
+		}
+		if err := tunnel.WaitConnected(ctx); err != nil {
+			return nil, netip.Addr{}, err
+		}
+		packetConn, destinationAddress, err := w.listenSerialAbortOnClose(ctx, tunnel, destination.Port, filteredAddresses) //H
+		if err != nil {                                                                                                     //H
 			return nil, netip.Addr{}, err //H
 		}
 		return iponly.NewPacketConn(w.logger, packetConn), destinationAddress, nil //H
+	}
+	if destination.Addr.IsValid() {
+		if err := checkDestinationAddressFamily(destination.Addr, tunnel.HasIPv4(), tunnel.HasIPv6()); err != nil {
+			return nil, netip.Addr{}, err
+		}
 	}
 	packetConn, err := tunnel.ListenPacket(ctx, destination)
 	if err != nil {
@@ -417,6 +452,102 @@ func (w *Outbound) ListenPacketWithDestination(ctx context.Context, destination 
 		return iponly.NewPacketConn(w.logger, packetConn), destination.Addr, nil //H
 	}
 	return iponly.NewPacketConn(w.logger, packetConn), netip.Addr{}, nil //H
+}
+
+func filterDestinationAddresses(addresses []netip.Addr, fqdn string, hasIPv4 bool, hasIPv6 bool) ([]netip.Addr, error) {
+	filtered := make([]netip.Addr, 0, len(addresses))
+	for _, addr := range addresses {
+		unmapped := addr.Unmap()
+		if unmapped.Is4() && hasIPv4 || unmapped.Is6() && hasIPv6 {
+			filtered = append(filtered, addr)
+		}
+	}
+	if len(filtered) == 0 {
+		if len(addresses) > 0 {
+			return nil, E.New("tunnel has no matching IPv4/IPv6 address family for ", fqdn)
+		}
+		return nil, E.New("no addresses found for ", fqdn)
+	}
+	return filtered, nil
+}
+
+func checkDestinationAddressFamily(addr netip.Addr, hasIPv4 bool, hasIPv6 bool) error {
+	unmapped := addr.Unmap()
+	if unmapped.Is4() && !hasIPv4 {
+		return E.New("missing IPv4 local address")
+	}
+	if unmapped.Is6() && !hasIPv6 {
+		return E.New("missing IPv6 local address")
+	}
+	return nil
+}
+
+func (w *Outbound) dialSerialAbortOnClose(ctx context.Context, tunnel *masque.Tunnel, network string, port uint16, destinationAddresses []netip.Addr) (net.Conn, error) {
+	var connErrors []error
+	for _, address := range destinationAddresses {
+		if err := ctx.Err(); err != nil {
+			if len(connErrors) > 0 {
+				return nil, E.Errors(connErrors...)
+			}
+			return nil, err
+		}
+		if w.isClosed() || tunnel.IsClosed() {
+			return nil, net.ErrClosed
+		}
+		conn, err := tunnel.DialContext(ctx, network, M.SocksaddrFrom(address, port))
+		if err == nil {
+			return conn, nil
+		}
+		if errors.Is(err, net.ErrClosed) || w.isClosed() || tunnel.IsClosed() {
+			if errors.Is(err, net.ErrClosed) {
+				return nil, err
+			}
+			return nil, net.ErrClosed
+		}
+		if ctx.Err() != nil {
+			if len(connErrors) == 0 {
+				return nil, err
+			}
+			connErrors = append(connErrors, err)
+			return nil, E.Errors(connErrors...)
+		}
+		connErrors = append(connErrors, err)
+	}
+	return nil, E.Errors(connErrors...)
+}
+
+func (w *Outbound) listenSerialAbortOnClose(ctx context.Context, tunnel *masque.Tunnel, port uint16, destinationAddresses []netip.Addr) (net.PacketConn, netip.Addr, error) {
+	var connErrors []error
+	for _, address := range destinationAddresses {
+		if err := ctx.Err(); err != nil {
+			if len(connErrors) > 0 {
+				return nil, netip.Addr{}, E.Errors(connErrors...)
+			}
+			return nil, netip.Addr{}, err
+		}
+		if w.isClosed() || tunnel.IsClosed() {
+			return nil, netip.Addr{}, net.ErrClosed
+		}
+		conn, err := tunnel.ListenPacket(ctx, M.SocksaddrFrom(address, port))
+		if err == nil {
+			return conn, address, nil
+		}
+		if errors.Is(err, net.ErrClosed) || w.isClosed() || tunnel.IsClosed() {
+			if errors.Is(err, net.ErrClosed) {
+				return nil, netip.Addr{}, err
+			}
+			return nil, netip.Addr{}, net.ErrClosed
+		}
+		if ctx.Err() != nil {
+			if len(connErrors) == 0 {
+				return nil, netip.Addr{}, err
+			}
+			connErrors = append(connErrors, err)
+			return nil, netip.Addr{}, E.Errors(connErrors...)
+		}
+		connErrors = append(connErrors, err)
+	}
+	return nil, netip.Addr{}, E.Errors(connErrors...)
 }
 
 func (w *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
@@ -433,8 +564,13 @@ func (w *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 func (w *Outbound) initializedTunnel(ctx context.Context) (*masque.Tunnel, error) { //H: the tunnel, once set up
 	select {
 	case <-w.await:
+	case <-w.done:
+		return nil, net.ErrClosed
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+	if w.isClosed() {
+		return nil, net.ErrClosed
 	}
 	tunnel := w.currentTunnel() //H
 	if tunnel == nil {
