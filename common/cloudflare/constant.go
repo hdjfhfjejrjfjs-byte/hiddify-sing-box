@@ -1,9 +1,9 @@
 package cloudflare
 
 const (
-	ApiUrl     = "https://api.cloudflareclient.com"
-	ApiVersion = "v0a4471"
-	ConnectSNI = "consumer-masque.cloudflareclient.com"
+	ApiUrl              = "https://api.cloudflareclient.com"
+	ApiVersion          = "v0a4471"
+	ConnectSNI          = "consumer-masque.cloudflareclient.com"
 	ZeroTierSNI         = "zt-masque.cloudflareclient.com"
 	ConnectURI          = "https://cloudflareaccess.com"
 	DefaultModel        = "PC"
@@ -13,7 +13,7 @@ const (
 	TunTypeMasque       = "masque"
 	DefaultLocale       = "en_US"
 	DefaultEndpointH2V4 = "162.159.198.2"
-	DefaultEndpointH2V6 = ""
+	DefaultEndpointH2V6 = "2606:4700:103::2"
 )
 
 var Headers = map[string]string{

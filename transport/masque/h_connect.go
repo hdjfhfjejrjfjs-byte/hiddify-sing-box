@@ -92,9 +92,13 @@ func (e *Tunnel) connectLeg(ctx context.Context, http2 bool) (*connection, net.A
 		conn.close()
 		return nil, endpoint, err
 	}
+	if rsp == nil {
+		conn.close()
+		return nil, endpoint, &StatusError{Text: "missing response"}
+	}
 	if rsp.StatusCode != http.StatusOK {
 		conn.close()
-		return nil, endpoint, &StatusError{Status: rsp.StatusCode, Text: rsp.Status}
+		return nil, endpoint, &StatusError{Status: rsp.StatusCode, Text: responseStatusText(rsp)}
 	}
 	return conn, endpoint, nil
 }
@@ -241,8 +245,12 @@ func (e *Tunnel) report(endpoint net.Addr, http2 bool, elapsed time.Duration, er
 		onRejected(err)
 		return
 	}
+	threshold := failoverAfter
+	if e.options.FailoverAfter > 0 {
+		threshold = e.options.FailoverAfter
+	}
 	e.failures[http2]++
-	failed := e.failures[http2] >= failoverAfter
+	failed := e.failures[http2] >= threshold
 	if failed {
 		e.failures[http2] = 0
 	}

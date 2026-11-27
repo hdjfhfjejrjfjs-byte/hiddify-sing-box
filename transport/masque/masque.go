@@ -5,10 +5,12 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 
 	connectip "github.com/Diniboy1123/connect-ip-go"
 	"github.com/sagernet/quic-go"
@@ -49,7 +51,10 @@ func ConnectTunnel(ctx context.Context, dialer N.Dialer, tlsConfig aTLS.Config, 
 			if strings.Contains(err.Error(), "tls: access denied") {
 				return nil, nil, nil, nil, errors.New("login failed! Please double-check if your tls key and cert is enrolled in the Cloudflare Access service")
 			}
-			return nil, nil, nil, nil, fmt.Errorf("failed to dial connect-ip over HTTP/2: %w", err)
+			if rsp != nil && rsp.StatusCode != http.StatusOK {
+				return nil, nil, nil, rsp, fmt.Errorf("failed to dial connect-ip over HTTP/2: %w", &StatusError{Status: rsp.StatusCode, Text: responseStatusText(rsp)})
+			}
+			return nil, nil, nil, rsp, fmt.Errorf("failed to dial connect-ip over HTTP/2: %w", err)
 		}
 		return nil, nil, ipConn, rsp, nil
 	}
@@ -76,6 +81,7 @@ func ConnectTunnel(ctx context.Context, dialer N.Dialer, tlsConfig aTLS.Config, 
 		conn, err = qtls.Dial(ctx, bufio.NewBindPacketConn(udpConn, quicEndpoint), tlsConfig, quicConfig)
 	}
 	if err != nil {
+		_ = udpConn.Close()
 		return nil, nil, nil, nil, err
 	}
 	tr := &http3.Transport{
@@ -97,7 +103,10 @@ func ConnectTunnel(ctx context.Context, dialer N.Dialer, tlsConfig aTLS.Config, 
 		if strings.Contains(err.Error(), "tls: access denied") {
 			return udpConn, nil, nil, nil, errors.New("login failed! Please double-check if your tls key and cert is enrolled in the Cloudflare Access service")
 		}
-		return udpConn, nil, nil, nil, fmt.Errorf("failed to dial connect-ip: %w", err)
+		if rsp != nil && rsp.StatusCode != http.StatusOK {
+			return udpConn, nil, nil, rsp, fmt.Errorf("failed to dial connect-ip: %w", &StatusError{Status: rsp.StatusCode, Text: responseStatusText(rsp)})
+		}
+		return udpConn, nil, nil, rsp, fmt.Errorf("failed to dial connect-ip: %w", err)
 	}
 	err = ipConn.AdvertiseRoute(ctx, []connectip.IPRoute{
 		{
@@ -122,6 +131,16 @@ func ConnectTunnel(ctx context.Context, dialer N.Dialer, tlsConfig aTLS.Config, 
 	return udpConn, tr, ipConn, rsp, nil
 }
 
+func responseStatusText(rsp *http.Response) string {
+	if rsp == nil {
+		return ""
+	}
+	if rsp.Status != "" {
+		return rsp.Status
+	}
+	return fmt.Sprintf("%d %s", rsp.StatusCode, http.StatusText(rsp.StatusCode))
+}
+
 func newHTTP2Client(dialer N.Dialer, baseTLSConfig aTLS.Config, endpoint *net.TCPAddr, connectURI string) (*http.Client, error) {
 	if endpoint == nil {
 		return nil, errors.New("missing HTTP/2 endpoint")
@@ -129,9 +148,10 @@ func newHTTP2Client(dialer N.Dialer, baseTLSConfig aTLS.Config, endpoint *net.TC
 	tlsConfig := baseTLSConfig.Clone()
 	tlsConfig.SetNextProtos([]string{"h2"})
 	dialTLS := func(ctx context.Context) (net.Conn, error) {
-		conn, err := dialer.DialContext(ctx, "tcp", M.SocksaddrFromNetIP(endpoint.AddrPort()))
+		addrPort := netip.AddrPortFrom(endpoint.AddrPort().Addr().Unmap(), endpoint.AddrPort().Port())
+		conn, err := dialer.DialContext(ctx, "tcp", M.SocksaddrFromNetIP(addrPort))
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("dial tcp %s: %w", addrPort, err)
 		}
 		tlsConn, err := tlsConfig.Client(conn)
 		if err != nil {
@@ -144,21 +164,57 @@ func newHTTP2Client(dialer N.Dialer, baseTLSConfig aTLS.Config, endpoint *net.TC
 		}
 		return tlsConn, nil
 	}
-	return &http.Client{
-		Transport: &http2.Transport{
-			DialTLSContext: func(ctx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
-				conn, err := dialTLS(ctx)
-				var rejection *tls.ECHRejectionError
-				if errors.As(err, &rejection) {
-					// The peer does not accept the offered ECH config (WARP does not). Drop it and
-					// retry once rather than failing the tunnel. //H
-					if capable, ok := tlsConfig.(interface{ SetECHConfigList([]byte) }); ok {
-						capable.SetECHConfigList(nil)
-					}
-					return dialTLS(ctx)
+	h2Transport := &http2.Transport{
+		DialTLSContext: func(ctx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
+			conn, err := dialTLS(ctx)
+			var rejection *tls.ECHRejectionError
+			if errors.As(err, &rejection) {
+				// The peer does not accept the offered ECH config (WARP does not). Drop it and
+				// retry once rather than failing the tunnel. //H
+				if capable, ok := tlsConfig.(interface{ SetECHConfigList([]byte) }); ok {
+					capable.SetECHConfigList(nil)
 				}
-				return conn, err
-			},
+				return dialTLS(ctx)
+			}
+			return conn, err
 		},
+	}
+	return &http.Client{
+		Transport: &h2SingleUseTransport{transport: h2Transport},
 	}, nil
+}
+
+type h2SingleUseTransport struct {
+	transport *http2.Transport
+}
+
+func (t *h2SingleUseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rsp, err := t.transport.RoundTrip(req)
+	if err != nil {
+		t.transport.CloseIdleConnections()
+		return nil, err
+	}
+	if rsp != nil && rsp.Body != nil {
+		rsp.Body = &h2ClosingBody{
+			ReadCloser: rsp.Body,
+			onClose:    t.transport.CloseIdleConnections,
+		}
+	}
+	return rsp, nil
+}
+
+func (t *h2SingleUseTransport) CloseIdleConnections() {
+	t.transport.CloseIdleConnections()
+}
+
+type h2ClosingBody struct {
+	io.ReadCloser
+	once    sync.Once
+	onClose func()
+}
+
+func (b *h2ClosingBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.once.Do(b.onClose)
+	return err
 }

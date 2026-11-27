@@ -3,19 +3,28 @@ package masque
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"net"
+	"net/http"
 	"net/netip"
 	"time"
 
 	"github.com/sagernet/sing-box/common/cloudflare"
 	"github.com/sagernet/sing-box/common/dialer"
-	"github.com/sagernet/sing-box/hiddify/warpscan"
+	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/transport/masque"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
+
+// probeConnectTunnel is masque.ConnectTunnel; tests may replace it.
+var probeConnectTunnel = masque.ConnectTunnel
+
+// detourCandidateProbeTimeout caps each candidate attempt in ProbeWARP when more detour candidates remain.
+var detourCandidateProbeTimeout = 2500 * time.Millisecond
 
 // EnrollWARP gives the WARP device id a new MASQUE key and returns its tunnel settings. The
 // device then only works over MASQUE, not WireGuard.
@@ -77,10 +86,11 @@ func (c *Config) Addresses() ([]netip.Prefix, error) {
 	return addresses, nil
 }
 
-// ProbeWARP times a handshake with the MASQUE endpoint of the device in config, through
-// options' dialer, at peer when it is set: whether MASQUE gets through, for the warp endpoint's
-// auto mode. vhttp h3 probes QUIC over UDP, h2 TLS over TCP, and auto both at once, answering
-// with the first that gets through.
+// ProbeWARP opens an end-to-end MASQUE CONNECT-IP tunnel with the device in config through
+// options' dialer (closing it immediately after 200 OK), so a middlebox or endpoint that finishes
+// TLS and then rejects CONNECT with 502/403/503 is never treated as working in WARP auto mode.
+// Behind a detour without a scanner or fixed peer, it rotates through compact verified Cloudflare
+// dual-stack candidates and remembers the winner for Outbound.startTunnel.
 func ProbeWARP(ctx context.Context, logger log.ContextLogger, options option.MASQUEOutboundOptions, config *Config, peer M.Socksaddr) (time.Duration, error) {
 	mode, err := tunnelMode(options)
 	if err != nil {
@@ -95,9 +105,12 @@ func ProbeWARP(ctx context.Context, logger log.ContextLogger, options option.MAS
 		return 0, err
 	}
 	probe := func(ctx context.Context, http2 bool) (time.Duration, error) {
+		if useDetourFailover(options, peer) {
+			return probeDetourCandidates(ctx, probeDialer, tlsConfig, options, config, http2)
+		}
 		var endpoint net.Addr
 		var err error
-		if hasPeer(peer) && peer.Addr.IsValid() {
+		if hasPeer(peer) {
 			endpoint, err = fixedEndpoint(config, peer, http2, options.UseIPv6)
 		} else {
 			endpoint, err = config.SelectEndpointFromConfig(http2, options.UseIPv6, config.port())
@@ -105,13 +118,98 @@ func ProbeWARP(ctx context.Context, logger log.ContextLogger, options option.MAS
 		if err != nil {
 			return 0, err
 		}
-		addrPort, _ := addrPortOf(endpoint)
-		return warpscan.MASQUEProbe(probeDialer, tlsConfig, http2)(ctx, addrPort)
+		return probeEndpoint(ctx, probeDialer, tlsConfig, options, endpoint, http2)
 	}
 	if mode != masque.ModeAuto {
 		return probe(ctx, mode == masque.ModeHTTP2)
 	}
 	return firstProbe(ctx, probe)
+}
+
+func probeDetourCandidates(ctx context.Context, probeDialer N.Dialer, tlsConfig tls.Config, options option.MASQUEOutboundOptions, config *Config, http2 bool) (time.Duration, error) {
+	candidates := orderedDetourCandidates(config, options, http2)
+	if len(candidates) == 0 {
+		return 0, E.New("no MASQUE detour candidate endpoints")
+	}
+	var errs []error
+	for i, candidate := range candidates {
+		if err := ctx.Err(); err != nil {
+			if len(errs) == 0 {
+				return 0, err
+			}
+			break
+		}
+		attemptCtx := ctx
+		cancel := func() {}
+		if i < len(candidates)-1 {
+			timeout := detourCandidateProbeTimeout
+			if deadline, ok := ctx.Deadline(); ok {
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					break
+				}
+				if half := remaining / 2; half < timeout {
+					timeout = half
+				}
+			}
+			attemptCtx, cancel = context.WithTimeout(ctx, timeout)
+		}
+		rtt, err := probeEndpoint(attemptCtx, probeDialer, tlsConfig, options, endpointAddr(candidate, http2), http2)
+		cancel()
+		if err == nil {
+			rememberDetourEndpoint(options, config, http2, candidate)
+			return rtt, nil
+		}
+		errs = append(errs, err)
+	}
+	if len(errs) == 0 {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		return 0, E.New("MASQUE detour probe failed")
+	}
+	return 0, E.Errors(errs...)
+}
+
+func probeEndpoint(ctx context.Context, probeDialer N.Dialer, tlsConfig tls.Config, options option.MASQUEOutboundOptions, endpoint net.Addr, http2 bool) (time.Duration, error) {
+	udpKeepalivePeriod := 30 * time.Second
+	if options.UDPKeepalivePeriod != 0 {
+		udpKeepalivePeriod = time.Duration(options.UDPKeepalivePeriod)
+	}
+	start := time.Now()
+	udpConn, tr, ipConn, rsp, err := probeConnectTunnel(
+		ctx,
+		probeDialer,
+		tlsConfig,
+		masque.DefaultQuicConfig(udpKeepalivePeriod, options.UDPInitialPacketSize),
+		masque.DefaultConnectURI,
+		endpoint,
+		http2,
+	)
+	elapsed := time.Since(start)
+	if ipConn != nil {
+		_ = ipConn.Close()
+	}
+	if tr != nil {
+		_ = tr.Close()
+	}
+	if udpConn != nil {
+		_ = udpConn.Close()
+	}
+	if err != nil {
+		return 0, err
+	}
+	if rsp == nil {
+		return 0, &masque.StatusError{Text: "missing response"}
+	}
+	if rsp.StatusCode != http.StatusOK {
+		statusText := rsp.Status
+		if statusText == "" {
+			statusText = fmt.Sprintf("%d %s", rsp.StatusCode, http.StatusText(rsp.StatusCode))
+		}
+		return 0, &masque.StatusError{Status: rsp.StatusCode, Text: statusText}
+	}
+	return elapsed, nil
 }
 
 // firstProbe runs probe over HTTP/3 and HTTP/2 at once and returns the first success, or the

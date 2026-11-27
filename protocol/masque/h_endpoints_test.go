@@ -29,16 +29,36 @@ func hSelect(t *testing.T, mode string, useIPv6 bool, scan func(bool) (net.Addr,
 	return selectEndpoints(context.Background(), log.NewNOPFactory().Logger(), hProfileConfig(), mode, useIPv6, M.Socksaddr{}, scan)
 }
 
-// The profile has no HTTP/2 IPv6 endpoint: auto with use_ipv6 must still start, on HTTP/3.
+// Enrolled profiles carry Cloudflare's default HTTP/2 IPv6 endpoint ([2606:4700:103::2]:443), so
+// auto and h2 both work with use_ipv6; a legacy saved profile with an empty endpoint_h2_v6 still
+// falls back to HTTP/3 in auto mode instead of failing.
 func TestH_SelectEndpointsAutoIPv6(t *testing.T) {
 	endpoint, h2Endpoint, mode, err := hSelect(t, masque.ModeAuto, true, nil)
+	require.NoError(t, err)
+	require.Equal(t, masque.ModeAuto, mode)
+	require.Equal(t, "[2606:4700:103::1]:443", endpoint.String())
+	require.Equal(t, "[2606:4700:103::2]:443", h2Endpoint.String())
+
+	h2Only, nilH2, mode, err := hSelect(t, masque.ModeHTTP2, true, nil)
+	require.NoError(t, err)
+	require.Equal(t, masque.ModeHTTP2, mode)
+	require.Equal(t, "[2606:4700:103::2]:443", h2Only.String())
+	require.Nil(t, nilH2)
+
+	legacy := &Config{
+		EndpointV4:   "162.159.198.1",
+		EndpointV6:   "2606:4700:103::1",
+		EndpointH2V4: cloudflare.DefaultEndpointH2V4,
+		EndpointH2V6: "",
+	}
+	endpoint, h2Endpoint, mode, err = selectEndpoints(context.Background(), log.NewNOPFactory().Logger(), legacy, masque.ModeAuto, true, M.Socksaddr{}, nil)
 	require.NoError(t, err)
 	require.Equal(t, masque.ModeHTTP3, mode)
 	require.Equal(t, "[2606:4700:103::1]:443", endpoint.String())
 	require.Nil(t, h2Endpoint)
 
-	_, _, _, err = hSelect(t, masque.ModeHTTP2, true, nil)
-	require.Error(t, err, "h2 alone has no endpoint to use")
+	_, _, _, err = selectEndpoints(context.Background(), log.NewNOPFactory().Logger(), legacy, masque.ModeHTTP2, true, M.Socksaddr{}, nil)
+	require.Error(t, err, "h2 alone has no endpoint to use when endpoint_h2_v6 is empty")
 }
 
 func TestH_SelectEndpointsScanner(t *testing.T) {

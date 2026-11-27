@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,8 +77,10 @@ type WARPEndpoint struct {
 	candidate     bool          // H: a new tunnel next to the one in use, see h_switch.go
 	discarded     atomic.Bool   // H: the candidate is not used
 	linkRefused   atomic.Bool   // H: Cloudflare refused masque.device, see h_link_device.go
-	starting      atomic.Bool   // H: a start is on its way to the tunnel, see Status
-	registerWith  hRegister     // H: tests: instead of the WARP API
+	starting              atomic.Bool               // H: a start is on its way to the tunnel, see Status
+	registerWith          hRegister                 // H: tests: instead of the WARP API
+	probedPeers           map[string]netip.AddrPort // H: answering peer per mode from raceModes, guarded by mtx
+	unregisterDetourCheck func()                    // H: removes monitoring member check on close, see h_detour_check.go
 }
 
 func NewWARPEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.WARPEndpointOptions) (adapter.Endpoint, error) {
@@ -266,10 +269,12 @@ func (w *WARPEndpoint) fail(err error) {
 func (w *WARPEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage == adapter.StartStateInitialize {
 		w.scope = scope
-		go func() { //H: the box closes the scope, not the endpoint; stop the background work with it
+		w.registerDetourCheck() //H: reject WARP-incapable detour members before green pings, see h_detour_check.go
+		go func() {             //H: the box closes the scope, not the endpoint; stop the background work with it
 			select {
 			case <-scope.Context().Done():
 				w.closeOnce.Do(func() { close(w.done) })
+				w.clearDetourCheck()
 				w.endSession()
 				w.profiles.release()
 			case <-w.done:
@@ -286,6 +291,7 @@ func (w *WARPEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) err
 
 func (w *WARPEndpoint) Close() error {
 	w.closeOnce.Do(func() { close(w.done) })              //H: stops the failover checks
+	w.clearDetourCheck()                                  //H
 	w.endSession()                                        //H
 	w.profiles.release()                                  //H: its devices go back to the pool
 	if w.scope != nil && w.scope.Context().Err() != nil { //H: the closing scope closes the inner endpoint
@@ -346,11 +352,15 @@ func (w *WARPEndpoint) DisplayType() string {
 // server_port when set, otherwise the profile's endpoint host and one of its ports, or the
 // port in the host when the profile lists none. //H
 func warpPeerEndpoint(config *C.WARPConfig, server option.ServerOptions) (string, uint16, error) {
-	if len(config.Peers) == 0 {
+	if config == nil || len(config.Peers) == 0 {
 		return "", 0, E.New("WARP config has no peers")
 	}
 	endpoint := config.Peers[0].Endpoint
-	address, portString, hasPort := strings.Cut(endpoint.Host, ":")
+	address, portString, splitErr := net.SplitHostPort(endpoint.Host)
+	hasPort := splitErr == nil
+	if !hasPort {
+		address = endpoint.Host
+	}
 	var port uint16
 	if len(endpoint.Ports) > 0 {
 		port = uint16(endpoint.Ports[rand.Intn(len(endpoint.Ports))])
@@ -376,6 +386,71 @@ func warpPeerEndpoint(config *C.WARPConfig, server option.ServerOptions) (string
 		return "", 0, E.New("WARP config has no peer address or port")
 	}
 	return address, port, nil
+}
+
+// warpPeerEndpoints returns the candidate IP:port peer endpoints of config. When server.Server is
+// empty and the profile has both IPv4 and IPv6 endpoints, it returns [v4AddrPort, v6AddrPort] so
+// WireGuard/AmneziaWG behind an IPv6-only detour can fall back to IPv6 when IPv4 fails. //H
+func warpPeerEndpoints(config *C.WARPConfig, server option.ServerOptions) ([]netip.AddrPort, error) {
+	if config == nil || len(config.Peers) == 0 {
+		return nil, E.New("WARP config has no peers")
+	}
+	endpoint := config.Peers[0].Endpoint
+	host, portString, splitErr := net.SplitHostPort(endpoint.Host)
+	hasPort := splitErr == nil
+	if !hasPort {
+		host = endpoint.Host
+	}
+	var port uint16
+	if len(endpoint.Ports) > 0 {
+		port = uint16(endpoint.Ports[rand.Intn(len(endpoint.Ports))])
+	} else if hasPort {
+		if parsed, err := strconv.ParseUint(portString, 10, 16); err == nil {
+			port = uint16(parsed)
+		}
+	}
+	if server.ServerPort != 0 {
+		port = server.ServerPort
+	}
+	if port == 0 {
+		return nil, E.New("WARP config has no peer address or port")
+	}
+	if server.Server != "" {
+		addr, err := netip.ParseAddr(strings.Trim(server.Server, "[]"))
+		if err != nil {
+			return nil, E.Cause(err, "parse WARP peer server")
+		}
+		return []netip.AddrPort{netip.AddrPortFrom(addr.Unmap(), port)}, nil
+	}
+	var addrs []netip.Addr
+	addAddr := func(addr netip.Addr) {
+		if !addr.IsValid() {
+			return
+		}
+		addr = addr.Unmap()
+		if !slices.Contains(addrs, addr) {
+			addrs = append(addrs, addr)
+		}
+	}
+	if hostAddr, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+		addAddr(hostAddr)
+	}
+	for _, candidate := range []string{endpoint.V4, endpoint.V6} {
+		if candidate == "" {
+			continue
+		}
+		if addrPort := M.ParseSocksaddr(candidate); addrPort.Addr.IsValid() {
+			addAddr(addrPort.Addr)
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, E.New("WARP config has no peer IP address")
+	}
+	endpoints := make([]netip.AddrPort, 0, len(addrs))
+	for _, addr := range addrs {
+		endpoints = append(endpoints, netip.AddrPortFrom(addr, port))
+	}
+	return endpoints, nil
 }
 
 // warpInterfaceAddresses returns the tunnel addresses of a WARP config; a missing family is

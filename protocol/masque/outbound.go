@@ -209,9 +209,18 @@ func (w *Outbound) startTunnel(appConfig *Config) error {
 		}
 		peer = M.SocksaddrFrom(addresses[0], peer.Port)
 	}
+	var rotator *detourEndpointRotator
+	if scanner == nil && !hasPeer(peer) && options.Detour != "" {
+		rotator = newDetourEndpointRotator(appConfig, options)
+		scan = rotator.InitialEndpoint
+	}
 	endpoint, h2Endpoint, mode, err := selectEndpoints(ctx, logger, appConfig, mode, options.UseIPv6, peer, scan)
 	if err != nil {
 		return E.New("failed to select endpoint: ", err)
+	}
+	failoverThreshold := 0
+	if rotator != nil {
+		failoverThreshold = 1
 	}
 	tunnel, err := masque.NewTunnel(ctx, logger, masque.TunnelOptions{
 		Dialer:               outboundDialer,
@@ -226,6 +235,7 @@ func (w *Outbound) startTunnel(appConfig *Config) error {
 		UDPInitialPacketSize: options.UDPInitialPacketSize,
 		MTU:                  options.MTU,
 		ReconnectDelay:       options.ReconnectDelay.Build(),
+		FailoverAfter:        failoverThreshold,
 	})
 	if err != nil {
 		if scanner != nil { //H
@@ -239,6 +249,8 @@ func (w *Outbound) startTunnel(appConfig *Config) error {
 		w.tunnelAccess.Lock()                            //H
 		w.scanner = scanner
 		w.tunnelAccess.Unlock() //H
+	} else if rotator != nil {
+		tunnel.SetFailover(rotator.OnConnected, rotator.NextEndpoint)
 	}
 	if w.onRejected != nil { //H
 		tunnel.SetOnRejected(w.onRejected) //H
