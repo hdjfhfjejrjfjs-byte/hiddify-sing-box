@@ -34,6 +34,8 @@ type TunnelOptions struct {
 	OnRejected func(err error) //H
 	// ConnectURI is the URI template of the CONNECT-IP request; DefaultConnectURI when empty.
 	ConnectURI string
+	// FailoverAfter is how many consecutive failed connects trigger NextEndpoint; 0 uses the default (2).
+	FailoverAfter int
 }
 
 // DefaultConnectURI is the CONNECT-IP URI of Cloudflare's MASQUE servers.

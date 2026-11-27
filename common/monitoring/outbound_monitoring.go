@@ -111,6 +111,10 @@ type OutboundMonitoring struct {
 	// tag; guarded by reloadAccess. See h_registry.go. //H
 	earlyObservers map[string]*Broadcaster[GroupEvent] //H
 
+	memberCheckAccess sync.RWMutex            //H: guards memberChecks, see h_member_check.go
+	memberCheckSeq    uint64                  //H
+	memberChecks      []registeredMemberCheck //H
+
 	cacheDirty atomic.Bool
 
 	cycleSeq     atomic.Uint64 // H: a typed atomic, 8-byte aligned also on 32-bit ARM, where a bare uint64 used with atomic.AddUint64 panics
@@ -769,20 +773,33 @@ func (m *OutboundMonitoring) tester(parent context.Context, tag string, interim 
 		return his, parent.Err()
 	default:
 	}
+	checkCtx, checkCancel := context.WithTimeout(parent, factor*m.urlTestTimeout) //H
+	checkErr := m.verifyGroupMember(checkCtx, tag, out.outbound)                  //H
+	checkCancel()                                                                 //H
+	if checkErr != nil {                                                          //H
+		his.Delay = TimeoutDelay                                                     //H
+		m.logger.Warn("MONITORING result ", tag, ": failed member check: ", checkErr) //H
+		return his, checkErr                                                         //H
+	} //H
 	if interim != nil { //H
 		interim(his, false)
 	}
-	if m.verifyIPv6 && (out.history.IPv6 == nil || out.history.IPv6FromCache) { //H: once per run, like the IP lookup
+	out.mu.Lock()                                                                      //H
+	needIPv6 := m.verifyIPv6 && (out.history.IPv6 == nil || out.history.IPv6FromCache) //H
+	needIpInfo := out.history.IpInfo == nil || out.history.IpInfoFromCache             //H
+	oldIpInfo := out.history.IpInfo                                                    //H
+	out.mu.Unlock()                                                                    //H
+	if needIPv6 { //H: once per run, like the IP lookup
 		his.IPv6 = m.verifyIPv6Of(parent, out, m.urls[idx]) //H
 	} //H
-	if out.history.IpInfo == nil || out.history.IpInfoFromCache { //H: until looked up in this run
+	if needIpInfo { //H: until looked up in this run
 
 		ctx, cancel2 := context.WithTimeout(parent, factor*m.urlTestTimeout) //H
 		defer cancel2()
 
 		newip, t, err := ipinfo.GetIpInfo(m.logger, ctx, out.outbound, m.ipInfoURL)
 		if err == nil {
-			his.IpInfo = mergeIpInfo(out.history.IpInfo, newip)
+			his.IpInfo = mergeIpInfo(oldIpInfo, newip)
 			if t < his.Delay {
 				his.Delay = t
 			}

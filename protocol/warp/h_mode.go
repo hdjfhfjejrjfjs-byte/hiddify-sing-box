@@ -11,6 +11,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/dialer"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/hiddify/warpscan"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -225,7 +226,7 @@ func (w *WARPEndpoint) start() {
 	if mode == modeMASQUE {
 		w.connectMASQUE(session, profile)
 	} else {
-		w.connect(session, profile.WireGuard)
+		w.connect(session, w.connectConfig(session, mode, profile.WireGuard))
 	}
 	w.starting.Store(false) //H: connected; the checks run from here on
 	select {
@@ -268,6 +269,32 @@ func (w *WARPEndpoint) clearFailedModes() {
 		w.failedModes.Delete(key)
 		return true
 	})
+	w.clearProbedPeers()
+}
+
+func (w *WARPEndpoint) setProbedPeer(mode string, peer netip.AddrPort) {
+	w.mtx.Lock()
+	defer w.mtx.Unlock()
+	if w.probedPeers == nil {
+		w.probedPeers = make(map[string]netip.AddrPort)
+	}
+	w.probedPeers[mode] = peer
+}
+
+func (w *WARPEndpoint) probedPeer(mode string) (netip.AddrPort, bool) {
+	w.mtx.Lock()
+	defer w.mtx.Unlock()
+	if w.probedPeers == nil {
+		return netip.AddrPort{}, false
+	}
+	peer, ok := w.probedPeers[mode]
+	return peer, ok
+}
+
+func (w *WARPEndpoint) clearProbedPeers() {
+	w.mtx.Lock()
+	defer w.mtx.Unlock()
+	clear(w.probedPeers)
 }
 
 func (w *WARPEndpoint) modeFailed(mode string) bool {
@@ -530,10 +557,11 @@ func (w *WARPEndpoint) raceDuration() time.Duration {
 	return raceTimeout
 }
 
-// tunnelRace is the outcome of raceModes: the handshake time of each tunnel that answered, and
-// the tunnels that did not.
+// tunnelRace is the outcome of raceModes: the handshake time of each tunnel that answered, the
+// peer address that answered for UDP tunnels, and the tunnels that did not.
 type tunnelRace struct {
 	answered map[string]time.Duration
+	peers    map[string]netip.AddrPort
 	silent   []string
 }
 
@@ -559,6 +587,7 @@ func (w *WARPEndpoint) pickTunnel(race tunnelRace) string {
 // raceModes makes a handshake with each tunnel at once. A start that ends meanwhile gets no
 // answers and no silent tunnels.
 func (w *WARPEndpoint) raceModes(done <-chan struct{}) tunnelRace {
+	w.clearProbedPeers()
 	ctx, cancel := context.WithTimeout(w.ctx, w.raceDuration())
 	defer cancel()
 	go func() {
@@ -568,7 +597,11 @@ func (w *WARPEndpoint) raceModes(done <-chan struct{}) tunnelRace {
 		case <-ctx.Done():
 		}
 	}()
-	probes := make(map[string]func(ctx context.Context) (time.Duration, error))
+	type probeOutcome struct {
+		rtt  time.Duration
+		peer netip.AddrPort
+	}
+	probes := make(map[string]func(ctx context.Context) (probeOutcome, error))
 	probeDialer, err := dialer.NewWithOptions(dialer.Options{Context: w.ctx, Options: w.options.DialerOptions, ResolverOnDetour: true})
 	if err != nil {
 		w.logger.ErrorContext(w.ctx, err)
@@ -585,29 +618,42 @@ func (w *WARPEndpoint) raceModes(done <-chan struct{}) tunnelRace {
 		if config == nil || config.PrivateKey == "" || len(config.Peers) == 0 {
 			continue
 		}
-		address, port, err := warpPeerEndpoint(config, w.options.ServerOptions)
-		if err != nil {
-			continue
-		}
-		addr, err := netip.ParseAddr(address)
-		if err != nil {
+		peers, err := warpPeerEndpoints(config, w.options.ServerOptions)
+		if err != nil || len(peers) == 0 {
 			continue
 		}
 		probe, err := warpscan.WireGuardProbe(probeDialer, config.PrivateKey, config.Peers[0].PublicKey, noise)
 		if err != nil {
 			continue
 		}
-		peer := netip.AddrPortFrom(addr, port)
-		probes[mode] = func(ctx context.Context) (time.Duration, error) { return probe(ctx, peer) }
+		probes[mode] = func(ctx context.Context) (probeOutcome, error) {
+			return probeEndpoints(ctx, probe, peers, raceAttempts)
+		}
 	}
 	if masqueIncluded {
 		if profile := w.profiles.usable(kindMASQUE); profile != nil {
-			probes[modeMASQUE] = func(ctx context.Context) (time.Duration, error) { return w.probeMASQUE(ctx, profile) }
+			probes[modeMASQUE] = func(ctx context.Context) (probeOutcome, error) {
+				var err error
+				for attempt := range raceAttempts {
+					tryCtx, tryCancel := sliceAttemptContext(ctx, raceAttempts-attempt)
+					rtt, probeErr := w.probeMASQUE(tryCtx, profile)
+					tryCancel()
+					if probeErr == nil {
+						return probeOutcome{rtt: rtt}, nil
+					}
+					err = probeErr
+					if ctx.Err() != nil {
+						break
+					}
+				}
+				return probeOutcome{rtt: -1}, err
+			}
 		}
 	}
 	type answer struct {
 		mode string
 		rtt  time.Duration
+		peer netip.AddrPort
 	}
 	answers := make(chan answer, len(probes))
 	for mode := range probes {
@@ -617,26 +663,27 @@ func (w *WARPEndpoint) raceModes(done <-chan struct{}) tunnelRace {
 	}
 	for mode, probe := range probes {
 		go func() {
-			var err error
-			for range raceAttempts {
-				var rtt time.Duration
-				if rtt, err = probe(ctx); err == nil {
-					answers <- answer{mode, rtt}
-					return
-				}
-				if ctx.Err() != nil {
-					break
-				}
+			outcome, err := probe(ctx)
+			if err == nil {
+				answers <- answer{mode: mode, rtt: outcome.rtt, peer: outcome.peer}
+				return
 			}
 			w.logger.DebugContext(w.ctx, "WARP auto mode: ", mode, ": ", err)
 			answers <- answer{mode: mode, rtt: -1}
 		}()
 	}
-	race := tunnelRace{answered: make(map[string]time.Duration)}
+	race := tunnelRace{
+		answered: make(map[string]time.Duration),
+		peers:    make(map[string]netip.AddrPort),
+	}
 	for range probes {
 		got := <-answers
 		if got.rtt >= 0 {
 			race.answered[got.mode] = got.rtt
+			if got.peer.IsValid() {
+				race.peers[got.mode] = got.peer
+				w.setProbedPeer(got.mode, got.peer)
+			}
 		} else {
 			race.silent = append(race.silent, got.mode)
 		}
@@ -647,4 +694,113 @@ func (w *WARPEndpoint) raceModes(done <-chan struct{}) tunnelRace {
 	default:
 	}
 	return race
+}
+
+// probeEndpoints tries peers in order (IPv4 first, then IPv6 when IPv4 fails and ctx is still
+// live) for up to attempts rounds, dividing any deadline on ctx across remaining tries so a silent
+// UDP blackhole on IPv4 still leaves time to probe IPv6.
+func probeEndpoints(ctx context.Context, probe warpscan.Probe, peers []netip.AddrPort, attempts int) (struct {
+	rtt  time.Duration
+	peer netip.AddrPort
+}, error) {
+	type outcome = struct {
+		rtt  time.Duration
+		peer netip.AddrPort
+	}
+	totalTries := attempts * len(peers)
+	tryIdx := 0
+	var lastErr error
+	for range attempts {
+		for _, peer := range peers {
+			triesLeft := totalTries - tryIdx
+			tryIdx++
+			tryCtx, tryCancel := sliceAttemptContext(ctx, triesLeft)
+			rtt, err := probe(tryCtx, peer)
+			tryCancel()
+			if err == nil {
+				return outcome{rtt: rtt, peer: peer}, nil
+			}
+			lastErr = err
+			if ctx.Err() != nil {
+				return outcome{rtt: -1}, lastErr
+			}
+		}
+	}
+	return outcome{rtt: -1}, lastErr
+}
+
+func sliceAttemptContext(ctx context.Context, triesLeft int) (context.Context, context.CancelFunc) {
+	if triesLeft <= 1 {
+		return ctx, func() {}
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return ctx, func() {}
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, remaining/time.Duration(triesLeft))
+}
+
+// connectConfig returns a shallow copy of config pinned to the peer address family that answered
+// raceModes (or a quick dual-stack probe when running in explicit wireguard/awg mode without the
+// scanner), without mutating the shared profile in the device pool.
+func (w *WARPEndpoint) connectConfig(session *warpSession, mode string, config *C.WARPConfig) *C.WARPConfig {
+	if config == nil || len(config.Peers) == 0 {
+		return config
+	}
+	peer, ok := w.probedPeer(mode)
+	if !ok && w.mode != modeAuto && !w.scannerEnabled() {
+		if peers, err := warpPeerEndpoints(config, w.options.ServerOptions); err == nil && len(peers) > 1 {
+			if probed, probeErr := w.probeModePeer(session.ctx, mode, config, peers); probeErr == nil {
+				peer, ok = probed, true
+				w.setProbedPeer(mode, peer)
+			}
+		}
+	}
+	if !ok || !peer.IsValid() {
+		return config
+	}
+	return configWithPeer(config, peer)
+}
+
+func (w *WARPEndpoint) probeModePeer(parent context.Context, mode string, config *C.WARPConfig, peers []netip.AddrPort) (netip.AddrPort, error) {
+	probeDialer, err := dialer.NewWithOptions(dialer.Options{Context: w.ctx, Options: w.options.DialerOptions, ResolverOnDetour: true})
+	if err != nil {
+		return netip.AddrPort{}, err
+	}
+	noise := w.options.Noise
+	if mode == modeAWG {
+		noise = warpscan.AWGProbeNoise(w.options.AWG)
+	}
+	probe, err := warpscan.WireGuardProbe(probeDialer, config.PrivateKey, config.Peers[0].PublicKey, noise)
+	if err != nil {
+		return netip.AddrPort{}, err
+	}
+	ctx, cancel := context.WithTimeout(parent, w.raceDuration())
+	defer cancel()
+	outcome, err := probeEndpoints(ctx, probe, peers, 1)
+	if err != nil {
+		return netip.AddrPort{}, err
+	}
+	return outcome.peer, nil
+}
+
+func configWithPeer(config *C.WARPConfig, peer netip.AddrPort) *C.WARPConfig {
+	if config == nil || len(config.Peers) == 0 || !peer.IsValid() {
+		return config
+	}
+	cloned := *config
+	cloned.Peers = slices.Clone(config.Peers)
+	cloned.Peers[0].Endpoint.Host = peer.String()
+	if peer.Addr().Is6() {
+		cloned.Peers[0].Endpoint.V4 = ""
+		cloned.Peers[0].Endpoint.V6 = peer.String()
+	} else {
+		cloned.Peers[0].Endpoint.V4 = peer.String()
+		cloned.Peers[0].Endpoint.V6 = ""
+	}
+	return &cloned
 }
