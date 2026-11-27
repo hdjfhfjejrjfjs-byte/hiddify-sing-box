@@ -61,6 +61,7 @@ func (o *hFakeOutbound) DialContext(ctx context.Context, network string, destina
 	return o.hRecordingDialer.DialContext(ctx, network, destination)
 }
 
+func (o *hFakeOutbound) Tag() string  { return o.tag }
 func (o *hFakeOutbound) Type() string { return "fake" }
 
 func (o *hFakeOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
@@ -170,16 +171,54 @@ func TestH_GetWarpProfileDetourNotFound(t *testing.T) {
 }
 
 func TestH_GetWarpProfileFallsBackToAllOutbounds(t *testing.T) {
+	first := &hFakeOutbound{hRecordingDialer: &hRecordingDialer{}, tag: "first"}
+	second := &hFakeOutbound{hRecordingDialer: &hRecordingDialer{}, tag: "second"}
+	ctx := service.ContextWith[adapter.OutboundManager](hTestContext(t), &hFakeOutboundManager{outbounds: []adapter.Outbound{first, second}})
+	var triedDirect bool
+	err := withWARPAPI(ctx, &option.WARPProfile{}, func(dialer N.Dialer) error {
+		if dialer == nil {
+			triedDirect = true
+			return errors.New("direct blocked")
+		}
+		_, err := dialer.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr("api.cloudflareclient.com:443"))
+		return err
+	})
+	require.Error(t, err)
+	require.True(t, triedDirect, "without profile.detour, direct is tried first")
+	require.Equal(t, 1, first.count())
+	require.Equal(t, 1, second.count())
+}
+
+// When profile.detour is set, withWARPAPI dials strictly through that outbound alone: never
+// direct, and never falling back to other unselected outbounds in OutboundManager.
+func TestH_WithWARPAPIStrictProfileDetour(t *testing.T) {
 	key, err := wgtypes.GeneratePrivateKey()
 	require.NoError(t, err)
 	first := &hFakeOutbound{hRecordingDialer: &hRecordingDialer{}, tag: "first"}
 	second := &hFakeOutbound{hRecordingDialer: &hRecordingDialer{}, tag: "second"}
 	ctx := service.ContextWith[adapter.OutboundManager](hTestContext(t), &hFakeOutboundManager{outbounds: []adapter.Outbound{first, second}})
+
 	profile, err := GetWarpProfile(ctx, &option.WARPProfile{PrivateKey: key.String(), Detour: "first"})
-	require.Error(t, err)
+	require.ErrorContains(t, err, "detour refused")
 	require.Nil(t, profile)
-	require.GreaterOrEqual(t, first.count(), 2, "detour is tried first, then again in the fallback loop")
-	require.NotZero(t, second.count())
+	require.Equal(t, 1, first.count(), "profile.detour is tried once per call")
+	require.Zero(t, second.count(), "other unselected outbounds must never be dialed")
+
+	var tried []N.Dialer
+	err = withWARPAPI(ctx, &option.WARPProfile{Detour: "first"}, func(dialer N.Dialer) error {
+		tried = append(tried, dialer)
+		return errors.New("proxy timeout")
+	})
+	require.EqualError(t, err, "proxy timeout")
+	require.Len(t, tried, 1)
+	require.Same(t, first, tried[0], "never nil (direct) and never second")
+
+	// Without OutboundManager in context, profile.detour must fail rather than dial direct (nil).
+	err = withWARPAPI(hTestContext(t), &option.WARPProfile{Detour: "first"}, func(dialer N.Dialer) error {
+		t.Fatalf("must not dial direct when profile.detour is set: %v", dialer)
+		return nil
+	})
+	require.ErrorContains(t, err, "missing outbound manager")
 }
 
 func TestH_GetWarpProfileWithoutOutboundManagerReturnsError(t *testing.T) {
@@ -779,4 +818,66 @@ func TestH_WARPDevicePool(t *testing.T) {
 	second.retire(second.usable(kindWireGuard), "gone")
 	fourth := loadWARPProfiles(ctx, hLogger(), "warp-d")
 	require.Nil(t, fourth.usable(kindWireGuard), "a retired device is not taken")
+}
+
+// Behind a detour in auto mode, raceDuration gives the detour extra time, orderTunnels gives
+// MASQUE a small prior on an unrated network while working UDP tunnels outscore it, and when no
+// race probe answers chooseMode picks MASQUE first (falling back to WireGuard/AWG if MASQUE
+// failed confirmAuto).
+func TestH_WARPAutoBehindDetourPrefersMASQUEOnSilentRace(t *testing.T) {
+	direct := hNewWARP(t, hTestContext(t), option.WARPEndpointOptions{Mode: modeAuto})
+	require.Equal(t, raceTimeout, direct.raceDuration())
+
+	detour := &hStatusDetour{tag: "proxy-out"}
+	detour.status.Store(uint32(adapter.StatusReady))
+	ep := hWARPBehind(t, detour.tag, detour)
+	require.Equal(t, detourRaceTimeout, ep.raceDuration())
+
+	if !masqueIncluded {
+		return
+	}
+
+	// On an unrated network behind a detour, MASQUE has a small positive prior on ties, while a
+	// working UDP tunnel outscores it once rated.
+	ep.ratedNetwork.Store(&warpscan.NetworkInfo{Name: "wifi/unrated"})
+	masqueFirst := 0
+	for range 600 {
+		if ep.orderTunnels([]string{modeWireGuard, modeMASQUE})[0] == modeMASQUE {
+			masqueFirst++
+		}
+	}
+	require.Greater(t, masqueFirst, 300, "MASQUE has detourMASQUEPrior on an unrated detour network")
+	for range 4 {
+		ep.tunnelConnected(modeWireGuard)
+	}
+	wgFirst := 0
+	for range 400 {
+		if ep.orderTunnels([]string{modeWireGuard, modeMASQUE})[0] == modeWireGuard {
+			wgFirst++
+		}
+	}
+	require.Greater(t, wgFirst, 250, "working UDP outscores the MASQUE prior")
+
+	// When no race probe answers behind a detour, chooseMode deterministically selects MASQUE
+	// first while MASQUE has not failed confirmAuto, and falls back to WG/AWG once MASQUE fails.
+	for range 10 {
+		session, _ := ep.beginSession()
+		chosen := ep.chooseMode(session)
+		close(session.finished)
+		require.Equal(t, modeMASQUE, chosen, "silent race behind detour must try MASQUE first")
+	}
+
+	ep.failedModes.Store(modeMASQUE, struct{}{})
+	session, _ := ep.beginSession()
+	chosen := ep.chooseMode(session)
+	close(session.finished)
+	require.Contains(t, []string{modeWireGuard, modeAWG}, chosen, "falls back to WG/AWG when MASQUE failed")
+
+	ep.failedModes.Store(modeWireGuard, struct{}{})
+	ep.failedModes.Store(modeAWG, struct{}{})
+	session, _ = ep.beginSession()
+	chosen = ep.chooseMode(session)
+	close(session.finished)
+	require.Equal(t, modeMASQUE, chosen, "when every tunnel failed, starts over with MASQUE")
+	require.False(t, ep.modeFailed(modeMASQUE), "failed modes were cleared on cycle reset")
 }

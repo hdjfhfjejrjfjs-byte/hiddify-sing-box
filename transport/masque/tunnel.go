@@ -44,6 +44,12 @@ type Tunnel struct {
 	http2Step      int
 	activeHTTP2    atomic.Bool // the current connection is HTTP/2
 	connected      atomic.Bool // H: a connection to the server is up; read without the lock, which a connect holds
+	closed         atomic.Bool // H: Close was called
+	started        atomic.Bool // H: Start(true) launched maintainTunnel
+
+	stateMtx   sync.Mutex    // H: guards connecting and attemptCh (never held across I/O)
+	connecting bool          // H: a connect() call is actively in flight
+	attemptCh  chan struct{} // H: closed when the current connect() attempt finishes
 
 	lastError atomic.Pointer[error] // H: why the last connect failed, nil once one worked; see LastError
 }
@@ -51,6 +57,111 @@ type Tunnel struct {
 // IsConnected reports whether the tunnel has a connection to the server. //H
 func (e *Tunnel) IsConnected() bool {
 	return e.connected.Load()
+}
+
+// IsClosed reports whether the tunnel has been closed. //H
+func (e *Tunnel) IsClosed() bool {
+	if e.closed.Load() {
+		return true
+	}
+	if e.ctx != nil {
+		select {
+		case <-e.ctx.Done():
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+// HasIPv4 reports whether the tunnel has an IPv4 local address configured. //H
+func (e *Tunnel) HasIPv4() bool {
+	if e.tunDevice != nil {
+		return e.tunDevice.HasIPv4()
+	}
+	for _, prefix := range e.options.Address {
+		if prefix.Addr().Unmap().Is4() {
+			return true
+		}
+	}
+	return false
+}
+
+// HasIPv6 reports whether the tunnel has an IPv6 local address configured. //H
+func (e *Tunnel) HasIPv6() bool {
+	if e.tunDevice != nil {
+		return e.tunDevice.HasIPv6()
+	}
+	for _, prefix := range e.options.Address {
+		addr := prefix.Addr()
+		if addr.Is6() && !addr.Is4In6() {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Tunnel) beginAttempt() {
+	e.stateMtx.Lock()
+	if !e.connecting {
+		e.connecting = true
+		e.attemptCh = make(chan struct{})
+	}
+	e.stateMtx.Unlock()
+}
+
+func (e *Tunnel) finishAttempt() {
+	e.stateMtx.Lock()
+	if e.connecting {
+		e.connecting = false
+		if e.attemptCh != nil {
+			close(e.attemptCh)
+			e.attemptCh = nil
+		}
+	}
+	e.stateMtx.Unlock()
+}
+
+// WaitConnected waits for an in-flight MASQUE connect attempt when the tunnel is not yet
+// connected, surfacing any connect error immediately instead of letting gVisor stall in SYN
+// retransmission. //H
+func (e *Tunnel) WaitConnected(ctx context.Context) error {
+	if e.IsClosed() {
+		return net.ErrClosed
+	}
+	if e.connected.Load() || !e.started.Load() {
+		return nil
+	}
+	e.stateMtx.Lock()
+	connecting := e.connecting
+	attemptCh := e.attemptCh
+	e.stateMtx.Unlock()
+
+	if connecting && attemptCh != nil {
+		select {
+		case <-attemptCh:
+		case <-e.ctx.Done():
+			return net.ErrClosed
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if e.IsClosed() {
+			return net.ErrClosed
+		}
+		if e.connected.Load() {
+			return nil
+		}
+	}
+	if err := e.LastError(); err != nil {
+		return E.Cause(err, "connect MASQUE tunnel")
+	}
+	if e.IsClosed() {
+		return net.ErrClosed
+	}
+	if e.connected.Load() {
+		return nil
+	}
+	return E.New("MASQUE tunnel is not connected")
 }
 
 func NewTunnel(ctx context.Context, logger logger.ContextLogger, options TunnelOptions) (*Tunnel, error) {
@@ -90,6 +201,8 @@ func (e *Tunnel) Start(resolve bool) error {
 		if err != nil {
 			return err
 		}
+		e.beginAttempt()
+		e.started.Store(true)
 		go e.maintainTunnel()
 	}
 	return nil
@@ -99,19 +212,42 @@ func (e *Tunnel) DialContext(ctx context.Context, network string, destination M.
 	if !destination.Addr.IsValid() {
 		return nil, E.Cause(os.ErrInvalid, "invalid non-IP destination")
 	}
-	return e.tunDevice.DialContext(ctx, network, destination)
+	if e.IsClosed() {
+		return nil, net.ErrClosed
+	}
+	if err := e.WaitConnected(ctx); err != nil {
+		return nil, err
+	}
+	conn, err := e.tunDevice.DialContext(ctx, network, destination)
+	if err != nil && e.IsClosed() {
+		return nil, net.ErrClosed
+	}
+	return conn, err
 }
 
 func (e *Tunnel) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	if !destination.Addr.IsValid() {
 		return nil, E.Cause(os.ErrInvalid, "invalid non-IP destination")
 	}
-	return e.tunDevice.ListenPacket(ctx, destination)
+	if e.IsClosed() {
+		return nil, net.ErrClosed
+	}
+	if err := e.WaitConnected(ctx); err != nil {
+		return nil, err
+	}
+	conn, err := e.tunDevice.ListenPacket(ctx, destination)
+	if err != nil && e.IsClosed() {
+		return nil, net.ErrClosed
+	}
+	return conn, err
 }
 
 func (e *Tunnel) Close() error {
 	// cancel first: a connect in progress holds the lock until the context ends
+	e.closed.Store(true)
+	e.connected.Store(false)
 	e.cancel()
+	e.finishAttempt()
 	e.mtx.Lock()
 	defer e.mtx.Unlock()
 	if e.ipConn != nil {
@@ -196,6 +332,7 @@ func (e *Tunnel) getIpConn() (*connectip.Conn, error) {
 	e.mtx.Lock()
 	defer e.mtx.Unlock()
 	if e.ctx.Err() != nil {
+		e.finishAttempt()
 		return nil, e.ctx.Err()
 	}
 	if e.ipConn != nil {
@@ -204,6 +341,7 @@ func (e *Tunnel) getIpConn() (*connectip.Conn, error) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for failures := 1; ; failures++ { //H
+		e.beginAttempt()
 		conn, err := e.connect()
 		if err == nil {
 			e.udpConn = conn.udpConn
@@ -212,14 +350,17 @@ func (e *Tunnel) getIpConn() (*connectip.Conn, error) {
 			e.activeHTTP2.Store(conn.http2)
 			e.connected.Store(true) //H
 			e.lastError.Store(nil)  //H
+			e.finishAttempt()
 			e.logger.InfoContext(e.ctx, "connected to MASQUE server over ", map[bool]string{true: "HTTP/2", false: "HTTP/3"}[conn.http2])
 			return conn.ipConn, nil
 		}
 		if e.ctx.Err() != nil {
+			e.finishAttempt()
 			return nil, e.ctx.Err()
 		}
 		e.logger.ErrorContext(e.ctx, E.Cause(err, "connect MASQUE tunnel"))
-		e.lastError.Store(&err)                                           //H
+		e.lastError.Store(&err) //H
+		e.finishAttempt()
 		timer.Reset(reconnectBackoff(e.options.ReconnectDelay, failures)) //H
 		select {
 		case <-e.ctx.Done():
@@ -234,6 +375,9 @@ func (e *Tunnel) closeIpConn(ipConn *connectip.Conn) bool {
 	defer e.mtx.Unlock()
 	if ipConn == e.ipConn {
 		e.connected.Store(false) //H
+		if e.ctx.Err() == nil && e.started.Load() {
+			e.beginAttempt()
+		}
 		e.ipConn.Close()
 		if e.udpConn != nil {
 			e.udpConn.Close()

@@ -41,18 +41,22 @@ func (w *WARPEndpoint) detourNetwork() string {
 // detourPath is the detour and, through its groups, the outbound that carries the traffic now;
 // nil without a detour or when it is not known.
 func (w *WARPEndpoint) detourPath() []adapter.Outbound {
-	if w.options.Detour == "" {
+	return w.detourPathFor(w.options.Detour, w.detourNetwork())
+}
+
+func (w *WARPEndpoint) detourPathFor(tag string, network string) []adapter.Outbound {
+	if tag == "" {
 		return nil
 	}
 	manager := service.FromContext[adapter.OutboundManager](w.ctx)
 	if manager == nil {
 		return nil
 	}
-	detour, loaded := manager.Outbound(w.options.Detour)
+	detour, loaded := manager.Outbound(tag)
 	if !loaded {
 		return nil
 	}
-	return adapter.GroupPath(detour, w.detourNetwork())
+	return adapter.GroupPath(detour, network)
 }
 
 // detourReady reports whether the detour carries traffic now; true without one. A lazy detour at
@@ -60,6 +64,30 @@ func (w *WARPEndpoint) detourPath() []adapter.Outbound {
 func (w *WARPEndpoint) detourReady() bool {
 	status, _ := adapter.PathStatus(w.detourPath())
 	return status == adapter.StatusReady
+}
+
+// waitProfileDetour waits once per start for profile.detour before registering a device over TCP,
+// so enrollment does not fail against a detour that is still starting.
+func (w *WARPEndpoint) waitProfileDetour(done <-chan struct{}) bool {
+	if w.options.Profile.Detour == "" {
+		return !ended(done)
+	}
+	w.mtx.Lock()
+	session := w.current
+	alreadyWaited := session != nil && session.done == done && session.waitedProfileDetour
+	w.mtx.Unlock()
+	if alreadyWaited {
+		return !ended(done)
+	}
+	if !w.waitDetourFor(done, w.options.Profile.Detour, N.NetworkTCP) {
+		return false
+	}
+	w.mtx.Lock()
+	if w.current != nil && w.current.done == done {
+		w.current.waitedProfileDetour = true
+	}
+	w.mtx.Unlock()
+	return true
 }
 
 // waitDetour waits until the detour carries traffic. A lazy outbound on the way is held meanwhile,
@@ -71,7 +99,11 @@ func (w *WARPEndpoint) detourReady() bool {
 // proxy that connects only at its first connection) is dialed through as it is. It stops waiting
 // when the detour failed or is not known. It reports false when the start ended.
 func (w *WARPEndpoint) waitDetour(done <-chan struct{}) bool {
-	if w.options.Detour == "" {
+	return w.waitDetourFor(done, w.options.Detour, w.detourNetwork())
+}
+
+func (w *WARPEndpoint) waitDetourFor(done <-chan struct{}, tag string, network string) bool {
+	if tag == "" {
 		return !ended(done)
 	}
 	held := make(map[string]func())
@@ -89,7 +121,7 @@ func (w *WARPEndpoint) waitDetour(done <-chan struct{}) bool {
 		if ended(done) {
 			return false
 		}
-		path := w.detourPath() // again each time: a group may move, and a reload replaces outbounds
+		path := w.detourPathFor(tag, network) // again each time: a group may move, and a reload replaces outbounds
 		for _, outbound := range path {
 			lazy, isLazy := outbound.(adapter.HeldLazy)
 			if !isLazy || held[outbound.Tag()] != nil {
@@ -110,14 +142,18 @@ func (w *WARPEndpoint) waitDetour(done <-chan struct{}) bool {
 			w.logger.WarnContext(w.ctx, "WARP: detour ", notReady.Tag(), " failed, connecting through it anyway")
 			return true
 		}
+		if !adapter.IsWarming(status) && w.sessionDetourTimedOut(done, notReady.Tag()) {
+			return true
+		}
 		if waiting == nil || waiting.Tag() != notReady.Tag() {
 			w.logger.InfoContext(w.ctx, "WARP: waiting for detour ", notReady.Tag(), " (", status, ")")
-			tag := notReady.Tag()
-			w.waitingDetour.Store(&tag)
+			waitingTag := notReady.Tag()
+			w.waitingDetour.Store(&waitingTag)
 		}
 		waiting = notReady
 		if !adapter.IsWarming(status) {
 			if connecting >= detourReadyWait {
+				w.markSessionDetourTimedOut(done, notReady.Tag())
 				w.logger.WarnContext(w.ctx, "WARP: detour ", notReady.Tag(), " is still ", status, " after ", detourReadyWait, ", connecting through it anyway")
 				return true
 			}
@@ -129,6 +165,26 @@ func (w *WARPEndpoint) waitDetour(done <-chan struct{}) bool {
 		case <-ticker.C:
 		}
 	}
+}
+
+func (w *WARPEndpoint) sessionDetourTimedOut(done <-chan struct{}, tag string) bool {
+	w.mtx.Lock()
+	defer w.mtx.Unlock()
+	s := w.current
+	return s != nil && s.done == done && !ended(s.finished) && s.timedOutDetours[tag]
+}
+
+func (w *WARPEndpoint) markSessionDetourTimedOut(done <-chan struct{}, tag string) {
+	w.mtx.Lock()
+	defer w.mtx.Unlock()
+	s := w.current
+	if s == nil || s.done != done || ended(s.finished) {
+		return
+	}
+	if s.timedOutDetours == nil {
+		s.timedOutDetours = make(map[string]bool)
+	}
+	s.timedOutDetours[tag] = true
 }
 
 func ended(done <-chan struct{}) bool {

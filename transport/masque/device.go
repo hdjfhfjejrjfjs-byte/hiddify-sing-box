@@ -15,6 +15,8 @@ type Device interface {
 	wgTun.Device
 	N.Dialer
 	Start() error
+	HasIPv4() bool
+	HasIPv6() bool
 }
 
 type DeviceOptions struct {
