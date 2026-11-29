@@ -17,6 +17,7 @@ var (
 	detourH2DualStackCandidates = []netip.AddrPort{
 		netip.MustParseAddrPort("162.159.198.2:443"),
 		netip.MustParseAddrPort("[2606:4700:103::2]:443"),
+		netip.MustParseAddrPort("162.159.198.3:443"),
 		netip.MustParseAddrPort("162.159.198.3:8443"),
 		netip.MustParseAddrPort("162.159.198.2:4443"),
 		netip.MustParseAddrPort("162.159.199.2:443"),

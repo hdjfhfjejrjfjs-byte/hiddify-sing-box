@@ -66,6 +66,8 @@ func (m *OutboundMonitoring) settle(task *testTask, state *outboundState, histor
 	}
 	if err == nil && !worked { // it works now; what was measured through it did not
 		m.retestDependents(task.outboundTag, make(map[string]bool))
+	} else if err != nil && !worked {
+		m.scheduleChainRecovery(task.outboundTag, state)
 	}
 	m.handResult(task, outcome)
 }

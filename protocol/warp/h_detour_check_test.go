@@ -191,6 +191,35 @@ func TestH_VerifyDetourMemberRejects502AndWrongKeyAndAcceptsIPv6PinnedEdge(t *te
 	require.ErrorContains(t, wgOnly.verifyDetourMember(hTestContext(t), tcpOnlyProxy), "WARP wireguard requires UDP support")
 }
 
+// When an earlier candidate fails public-key pinning (e.g. a POP serving a non-MASQUE web cert)
+// and an IPv6 candidate blackholes TCP SYN on an IPv4-only VPS, progressive stagger still reaches
+// the remaining working candidate instead of starving behind the blackholed candidate.
+func TestH_VerifyDetourMemberAdvancesPastWrongKeyAndBlackholedIPv6(t *testing.T) {
+	goodAddr, pinnedPub := startPinnedTLSServer(t, "tcp4", "127.0.0.1:0")
+	spoofAddr, _ := startPinnedTLSServer(t, "tcp4", "127.0.0.1:0")
+	const blackholeV6 = "[2606:4700:103::2]:443"
+
+	overrideDetourCheckGlobals(t, pinnedPub, []string{spoofAddr, blackholeV6, goodAddr})
+	ep := hNewWARP(t, hTestContext(t), option.WARPEndpointOptions{Mode: modeAuto})
+
+	ipv4OnlyVPS := &hCustomOutbound{
+		tag:      "ipv4-only-trojan",
+		networks: []string{N.NetworkTCP, N.NetworkUDP},
+		dial: func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+			if destination.String() == blackholeV6 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", destination.String())
+		},
+	}
+
+	start := time.Now()
+	require.NoError(t, ep.verifyDetourMember(hTestContext(t), ipv4OnlyVPS))
+	require.Less(t, time.Since(start), time.Second, "must advance past blackholed IPv6 via stagger without waiting for full timeout")
+}
+
 // WARPEndpoint.Start(StartStateInitialize) registers verifyDetourMember on OutboundMonitoring for
 // options.Detour, and Close() unregisters it cleanly.
 func TestH_WARPEndpointRegistersAndUnregistersMonitoringCheck(t *testing.T) {

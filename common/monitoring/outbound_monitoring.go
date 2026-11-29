@@ -166,6 +166,7 @@ func (m *OutboundMonitoring) retestAll() {
 	for _, state := range m.reg().outbounds {
 		state.mu.Lock()
 		state.invalid = true
+		state.chainRecheckUsed = false //H
 		state.mu.Unlock()
 	}
 	m.Touch()
@@ -275,10 +276,12 @@ func (m *OutboundMonitoring) getMinGroupOutboundHistory(groupTag string) *adapte
 
 func (m *OutboundMonitoring) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
 	m.Touch()
+	m.retestInvalidOnTraffic(matchOutbound) //H
 	return conn
 }
 func (m *OutboundMonitoring) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) N.PacketConn {
 	m.Touch()
+	m.retestInvalidOnTraffic(matchOutbound) //H
 	return conn
 }
 
@@ -292,6 +295,7 @@ func (noopFlowTracker) CloseFlow(tun.FlowCloseReason) {}
 
 func (m *OutboundMonitoring) RoutedFlow(ctx context.Context, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) tun.FlowTracker {
 	m.Touch()
+	m.retestInvalidOnTraffic(matchOutbound) //H
 	return noopFlowTracker{}
 }
 
@@ -754,9 +758,7 @@ func (m *OutboundMonitoring) tester(parent context.Context, tag string, interim 
 	if staged { //H
 		delay, err = m.stagedURLTest(parent, m.urls[idx], out.outbound, interim, worked)
 	} else {
-		ctx, cancel := context.WithTimeout(parent, factor*m.urlTestTimeout) //H
-		defer cancel()
-		delay, err = urltest.URLTest(ctx, m.urls[idx], out.outbound)
+		delay, err = m.singleURLTest(parent, m.urls[idx], out.outbound, factor, worked) //H
 	}
 
 	his := adapter.URLTestHistory{
@@ -967,7 +969,9 @@ func (m *OutboundMonitoring) applyResult(outcome testOutcome) *adapter.URLTestHi
 	}
 	if outcome.err == nil && outcome.history.Delay > 0 && outcome.history.Delay < TimeoutDelay { //H
 		state.history.LastGood = outcome.history.Delay //H
+		state.chainRecheckUsed = false                 //H
 	} //H
+	state.chainRecheckPending = false //H
 	state.history.Delay = outcome.history.Delay
 	state.history.Time = outcome.history.Time
 	state.history.Error = testError(outcome.err) //H
@@ -1277,8 +1281,10 @@ type outboundState struct {
 	enqueuedCycle  uint64
 	from_cache     bool
 	// H: history is a staged test's early miss, not a result; confirmed is the last result
-	tentative bool
-	confirmed adapter.URLTestHistory
+	tentative           bool
+	confirmed           adapter.URLTestHistory
+	chainRecheckUsed    bool // H: one automatic idle recovery check per chain-hop failure streak
+	chainRecheckPending bool // H: a post-failure chain-hop recovery timer is waiting
 
 	history adapter.URLTestHistory
 }

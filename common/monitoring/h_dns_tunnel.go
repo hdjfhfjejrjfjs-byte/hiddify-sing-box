@@ -20,11 +20,15 @@ var dnsTunnelTypes = map[string]bool{
 // dnsTunnelTimeoutFactor scales every timeout of a test that goes over a DNS tunnel.
 const dnsTunnelTimeoutFactor = 3
 
-// timeoutFactor is dnsTunnelTimeoutFactor when the outbound's traffic goes over a DNS tunnel:
-// it is one, a group selects one, or it dials through one; else 1.
+// timeoutFactor is dnsTunnelTimeoutFactor when the outbound's traffic goes over a DNS tunnel (it
+// is one, a group selects one, or it dials through one), chainedTimeoutFactor when it is a
+// non-group outbound dialing through another proxy/group, else 1.
 func (m *OutboundMonitoring) timeoutFactor(out adapter.Outbound) time.Duration {
 	if m.overDNSTunnel(out, m.reg().outbounds, maxGroupDepth) {
 		return dnsTunnelTimeoutFactor
+	}
+	if m.isChainedOutbound(out) {
+		return chainedTimeoutFactor
 	}
 	return 1
 }

@@ -23,10 +23,11 @@ import (
 // before OutboundMonitoring publishes a green delay. Overridable in tests.
 var (
 	detourCheckEndpoints = []string{
+		"162.159.198.3:443",
 		"162.159.198.2:443",
 		"[2606:4700:103::2]:443",
 		"162.159.198.3:8443",
-		"162.159.199.2:443",
+		"162.159.198.2:4443",
 	}
 	detourCheckPublicKey = mustParseMASQUEPublicKey(cloudflare.MASQUEEndpointPublicKey)
 	detourCheckTimeout   = 4 * time.Second
@@ -124,17 +125,7 @@ func (w *WARPEndpoint) verifyDetourMember(ctx context.Context, outbound adapter.
 		return verifyWARPEdgeTLS(callCtx, outbound, target, serverName, pinnedKey)
 	}
 
-	primaryCount := min(2, len(targets))
-	err := raceDetourTargets(checkCtx, targets[:primaryCount], detourCheckStagger, checkOne)
-	if err == nil {
-		return nil
-	}
-	if len(targets) > primaryCount && checkCtx.Err() == nil {
-		if fallbackErr := raceDetourTargets(checkCtx, targets[primaryCount:], detourCheckStagger, checkOne); fallbackErr == nil {
-			return nil
-		}
-	}
-	return err
+	return raceDetourTargets(checkCtx, targets, detourCheckStagger, checkOne)
 }
 
 func (w *WARPEndpoint) detourCheckTargets() []M.Socksaddr {
@@ -176,43 +167,55 @@ func raceDetourTargets(
 	defer cancel()
 
 	results := make(chan error, len(targets))
-	firstFailed := make(chan struct{}, 1)
-
-	go func() {
-		err := checkOne(raceCtx, targets[0])
-		if err != nil {
-			select {
-			case firstFailed <- struct{}{}:
-			default:
-			}
+	launched := 0
+	launchOne := func() bool {
+		if launched >= len(targets) {
+			return false
 		}
-		results <- err
-	}()
+		target := targets[launched]
+		launched++
+		go func() {
+			results <- checkOne(raceCtx, target)
+		}()
+		return true
+	}
 
-	launched := 1
+	launchOne()
 	var timer *time.Timer
 	var timerCh <-chan time.Time
-	if stagger <= 0 {
-		for _, target := range targets[1:] {
-			launched++
-			go func() { results <- checkOne(raceCtx, target) }()
-		}
-	} else {
-		timer = time.NewTimer(stagger)
-		defer timer.Stop()
-		timerCh = timer.C
-	}
-
-	startRemaining := func() {
+	resetTimer := func() {
 		if launched >= len(targets) {
+			if timer != nil {
+				timer.Stop()
+			}
+			timerCh = nil
 			return
 		}
-		for _, target := range targets[1:] {
-			launched++
-			go func() { results <- checkOne(raceCtx, target) }()
+		if stagger <= 0 {
+			for launchOne() {
+			}
+			timerCh = nil
+			return
 		}
-		timerCh = nil
+		if timer == nil {
+			timer = time.NewTimer(stagger)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(stagger)
+		}
+		timerCh = timer.C
 	}
+	resetTimer()
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 
 	var firstErr error
 	received := 0
@@ -227,11 +230,15 @@ func raceDetourTargets(
 			if firstErr == nil {
 				firstErr = err
 			}
-			startRemaining()
-		case <-firstFailed:
-			startRemaining()
+			if launchOne() {
+				resetTimer()
+			}
 		case <-timerCh:
-			startRemaining()
+			if launchOne() {
+				resetTimer()
+			} else {
+				timerCh = nil
+			}
 		}
 	}
 	return firstErr
