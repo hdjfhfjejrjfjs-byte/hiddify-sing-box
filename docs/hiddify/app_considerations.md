@@ -65,14 +65,20 @@ do about it. Items marked **Required** break or misbehave until they are handled
   `transport/call/tunnel` (VP8 tunnel obfuscator and relay framing), `transport/call/livekit`
   (LiveKit signaling and DataPacket protobuf wire codec), `transport/sudoku` (`obfs/sudoku`,
   `obfs/httpmask`, `crypto`, KIP control frames, address codec, session key derivation, and replay
-  protection), plus the `replace/` fork wire codecs in `replace/wireguard-go/hiddify` and
-  `replace/amneziawg-go/device` (QUIC v1 Initial and AmneziaWG noise packet builders),
-  `replace/sing/common/domain` (LOUDS succinct domain and AdGuard matchers), `replace/soar` (DNS
-  wire, truncated-tag ChaCha20-Poly1305, Ed25519/X25519 handshake, and frame/varint codecs), and
-  `replace/MasterDnsVPN/internal/{basecodec,security,compression,vpnproto,dnsparser}` (LowerBase36/32
-  and RawBase64, stream/AEAD security codecs, pure-Rust zstd/LZ4/raw-DEFLATE compression, VPN
-  framing, and DNS parser/response/TXT transport) are implemented in the Cargo workspace under
-  `rust/` and linked against `libhiddify_rs.a` (`CGO_ENABLED=1`).
+  protection), `route/rule` (`RegexSet` and `Aho-Corasick` domain/process/package pattern matchers),
+  plus the `replace/` fork cores in `replace/wireguard-go` and `replace/amneziawg-go` (QUIC v1
+  Initial, AmneziaWG noise and obfuscation chain, cookie MAC/XChaCha20-Poly1305, `AllowedIPs` radix
+  trie, and Noise BLAKE2s HKDF/X25519), `replace/sing/common/domain` (LOUDS succinct domain and
+  AdGuard matchers), `replace/soar` (DNS wire, truncated-tag ChaCha20-Poly1305, Ed25519/X25519
+  handshake, frame/varint codecs, and session/stream reassembly state machine),
+  `replace/MasterDnsVPN/internal/{basecodec,security,compression,vpnproto,dnsparser,arq}`
+  (LowerBase36/32 and RawBase64, stream/AEAD security codecs, pure-Rust zstd/LZ4/raw-DEFLATE
+  compression, VPN framing, DNS parser/response/TXT transport, and ARQ/RTO/NACK state machine),
+  `replace/sing-vmess` (recursive HMAC-SHA256 KDF, AuthID, AEAD/Stream/AES-128-CFB/FNV1a chunk
+  codecs, and XUDP framing), and `replace/sing-openvpn` (`tls-auth`/`tls-crypt`/`tls-crypt-v2`
+  control wrap, AEAD/CBC/CFB/OFB data codecs, LZO1X compress/decompress, fragmentation/reassembly,
+  replay window, TLS1 PRF/key-method 2, session-ID HMAC, and `proto/packet` codec) are implemented
+  in the Cargo workspace under `rust/` and linked against `libhiddify_rs.a` (`CGO_ENABLED=1`).
   **Required:** build the Rust static libraries first (`make rust` or `./rust/build.sh all` on Apple
   for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`,
   and `x86_64-apple-ios`; `./rust/build.sh <target-triple>` elsewhere) before running `go build`,

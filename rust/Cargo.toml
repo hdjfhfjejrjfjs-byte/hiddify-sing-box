@@ -11,6 +11,8 @@ members = [
     "crates/hiddify-net",
     "crates/hiddify-wg",
     "crates/hiddify-dns-tunnel",
+    "crates/hiddify-vmess",
+    "crates/hiddify-openvpn",
     "crates/hiddify-ffi",
 ]
 

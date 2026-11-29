@@ -5,6 +5,7 @@ use hiddify_srs::geosite::{
     geosite_read_bytes_counted, geosite_read_items, geosite_read_metadata, geosite_write_all,
     geosite_write_bytes,
 };
+use hiddify_srs::pattern::{KeywordMatcher, RegexSetMatcher};
 
 use crate::{slice_from_raw, write_err, CReadCallback, CbReader, HiddifyBuf};
 
@@ -202,4 +203,122 @@ pub unsafe extern "C" fn hiddify_geosite_read_string_cb(
         }
         Err(e) => write_err(out_err, e),
     }
+}
+
+// --- Pattern (RegexSet & Aho-Corasick Keyword) FFI ---
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_pattern_regex_new(
+    packed_ptr: *const u8,
+    packed_len: usize,
+    out_handle: *mut usize,
+    out_bad_idx: *mut usize,
+    out_err: *mut HiddifyBuf,
+) -> i32 {
+    let mut r = slice_from_raw(packed_ptr, packed_len);
+    let exprs = unpack_strings(&mut r);
+    match RegexSetMatcher::new(&exprs) {
+        Ok(m) => {
+            *out_handle = Box::into_raw(Box::new(m)) as usize;
+            0
+        }
+        Err((idx, msg)) => {
+            if !out_bad_idx.is_null() {
+                *out_bad_idx = idx;
+            }
+            write_err(out_err, msg)
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_pattern_regex_free(handle: usize) {
+    if handle != 0 {
+        drop(Box::from_raw(handle as *mut RegexSetMatcher));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_pattern_regex_match(
+    handle: usize,
+    text_ptr: *const u8,
+    text_len: usize,
+    to_lower: u8,
+) -> u8 {
+    if handle == 0 {
+        return 0;
+    }
+    let m = &*(handle as *const RegexSetMatcher);
+    let text = String::from_utf8_lossy(slice_from_raw(text_ptr, text_len));
+    let matched = if to_lower != 0 {
+        m.is_match_lower(&text)
+    } else {
+        m.is_match(&text)
+    };
+    if matched { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_pattern_regex_match_any(
+    handle: usize,
+    packed_ptr: *const u8,
+    packed_len: usize,
+) -> u8 {
+    if handle == 0 {
+        return 0;
+    }
+    let m = &*(handle as *const RegexSetMatcher);
+    let mut r = slice_from_raw(packed_ptr, packed_len);
+    if r.len() < 4 {
+        return 0;
+    }
+    let cnt = u32::from_ne_bytes(r[..4].try_into().unwrap()) as usize;
+    r = &r[4..];
+    for _ in 0..cnt {
+        if r.len() < 4 {
+            break;
+        }
+        let n = u32::from_ne_bytes(r[..4].try_into().unwrap()) as usize;
+        r = &r[4..];
+        if r.len() < n {
+            break;
+        }
+        let s = String::from_utf8_lossy(&r[..n]);
+        r = &r[n..];
+        if m.is_match(&s) {
+            return 1;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_pattern_keyword_new(
+    packed_ptr: *const u8,
+    packed_len: usize,
+) -> usize {
+    let mut r = slice_from_raw(packed_ptr, packed_len);
+    let kws = unpack_strings(&mut r);
+    Box::into_raw(Box::new(KeywordMatcher::new(&kws))) as usize
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_pattern_keyword_free(handle: usize) {
+    if handle != 0 {
+        drop(Box::from_raw(handle as *mut KeywordMatcher));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_pattern_keyword_match_lower(
+    handle: usize,
+    text_ptr: *const u8,
+    text_len: usize,
+) -> u8 {
+    if handle == 0 {
+        return 0;
+    }
+    let m = &*(handle as *const KeywordMatcher);
+    let text = String::from_utf8_lossy(slice_from_raw(text_ptr, text_len));
+    if m.is_match_lower(&text) { 1 } else { 0 }
 }

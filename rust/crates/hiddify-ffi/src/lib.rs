@@ -34,6 +34,10 @@ pub mod edgescan_ffi;
 pub use edgescan_ffi::*;
 pub mod srs_ext_ffi;
 pub use srs_ext_ffi::*;
+pub mod vmess_ffi;
+pub use vmess_ffi::*;
+pub mod openvpn_ffi;
+pub use openvpn_ffi::*;
 pub mod sniff_ext_ffi;
 pub use sniff_ext_ffi::*;
 pub mod sudoku_ext_ffi;
@@ -48,6 +52,10 @@ pub mod livekit_xpad_ffi;
 pub use livekit_xpad_ffi::*;
 pub mod dns_tunnel_ffi;
 pub use dns_tunnel_ffi::*;
+pub mod soar_session_ffi;
+pub use soar_session_ffi::*;
+pub mod masterdns_arq_ffi;
+pub use masterdns_arq_ffi::*;
 
 #[repr(C)]
 pub struct HiddifyBuf {

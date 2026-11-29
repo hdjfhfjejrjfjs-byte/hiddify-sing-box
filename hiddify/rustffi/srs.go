@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"runtime"
 	"runtime/cgo"
 	"unsafe"
 )
@@ -508,4 +509,83 @@ func GeositeReadString(r io.Reader) (string, error) {
 		return "", takeError(outErr, "geosite read string failed")
 	}
 	return string(takeBytes(outBuf)), nil
+}
+
+// --- Pattern (RegexSet & Aho-Corasick Keyword) FFI ---
+
+type RegexSetMatcher struct {
+	handle C.uintptr_t
+}
+
+func freeRegexSetMatcher(h uintptr) {
+	C.hiddify_pattern_regex_free(C.uintptr_t(h))
+}
+
+func NewRegexSetMatcher(expressions []string) (*RegexSetMatcher, int, error) {
+	packed := appendStrGroup(nil, expressions)
+	ptr, n := slicePtr(packed)
+	var handle C.uintptr_t
+	var badIdx C.size_t
+	var outErr C.HiddifyBuf
+	if C.hiddify_pattern_regex_new(ptr, n, &handle, &badIdx, &outErr) != 0 {
+		return nil, int(badIdx), takeError(outErr, "invalid regex")
+	}
+	m := &RegexSetMatcher{handle: handle}
+	runtime.AddCleanup(m, freeRegexSetMatcher, uintptr(handle))
+	return m, -1, nil
+}
+
+func (m *RegexSetMatcher) Match(text string, toLower bool) bool {
+	if m == nil || m.handle == 0 {
+		return false
+	}
+	ptr, n := stringPtr(text)
+	var lower C.uint8_t
+	if toLower {
+		lower = 1
+	}
+	matched := C.hiddify_pattern_regex_match(m.handle, ptr, n, lower) != 0
+	runtime.KeepAlive(m)
+	return matched
+}
+
+func (m *RegexSetMatcher) MatchAny(items []string) bool {
+	if m == nil || m.handle == 0 || len(items) == 0 {
+		return false
+	}
+	if len(items) == 1 {
+		return m.Match(items[0], false)
+	}
+	packed := appendStrGroup(nil, items)
+	ptr, n := slicePtr(packed)
+	matched := C.hiddify_pattern_regex_match_any(m.handle, ptr, n) != 0
+	runtime.KeepAlive(m)
+	return matched
+}
+
+type KeywordMatcher struct {
+	handle C.uintptr_t
+}
+
+func freeKeywordMatcher(h uintptr) {
+	C.hiddify_pattern_keyword_free(C.uintptr_t(h))
+}
+
+func NewKeywordMatcher(keywords []string) *KeywordMatcher {
+	packed := appendStrGroup(nil, keywords)
+	ptr, n := slicePtr(packed)
+	handle := C.hiddify_pattern_keyword_new(ptr, n)
+	m := &KeywordMatcher{handle: handle}
+	runtime.AddCleanup(m, freeKeywordMatcher, uintptr(handle))
+	return m
+}
+
+func (m *KeywordMatcher) MatchLower(text string) bool {
+	if m == nil || m.handle == 0 || text == "" {
+		return false
+	}
+	ptr, n := stringPtr(text)
+	matched := C.hiddify_pattern_keyword_match_lower(m.handle, ptr, n) != 0
+	runtime.KeepAlive(m)
+	return matched
 }

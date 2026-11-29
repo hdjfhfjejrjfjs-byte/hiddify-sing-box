@@ -18,4 +18,6 @@ hiddify-edgescan = { path = "../hiddify-edgescan" }
 hiddify-net = { path = "../hiddify-net" }
 hiddify-wg = { path = "../hiddify-wg" }
 hiddify-dns-tunnel = { path = "../hiddify-dns-tunnel" }
+hiddify-vmess = { path = "../hiddify-vmess" }
+hiddify-openvpn = { path = "../hiddify-openvpn" }
 libc = "0.2"
