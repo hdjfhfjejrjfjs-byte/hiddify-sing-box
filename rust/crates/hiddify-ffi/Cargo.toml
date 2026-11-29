@@ -15,4 +15,5 @@ hiddify-sudoku = { path = "../hiddify-sudoku" }
 hiddify-vless-enc = { path = "../hiddify-vless-enc" }
 hiddify-kcp = { path = "../hiddify-kcp" }
 hiddify-edgescan = { path = "../hiddify-edgescan" }
+hiddify-net = { path = "../hiddify-net" }
 libc = "0.2"

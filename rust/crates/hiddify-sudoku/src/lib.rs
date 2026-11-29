@@ -1,6 +1,7 @@
 pub mod call_tunnel;
 pub mod crypto;
 pub mod go_rand;
+pub mod httpmask;
 pub mod kip;
 pub mod obfs;
 
@@ -8,8 +9,40 @@ pub mod obfs;
 mod tests {
     use super::call_tunnel::*;
     use super::crypto::*;
+    use super::httpmask::*;
     use super::kip::*;
     use super::obfs::*;
+
+    #[test]
+    fn test_httpmask_pathroot_auth_and_masker() {
+        assert_eq!(normalize_path_root(" /abc_12-3/ "), "/abc_12-3");
+        assert_eq!(normalize_path_root("a/b"), "");
+        assert_eq!(join_path_root("root1", "/ws"), "/root1/ws");
+        assert_eq!(
+            strip_path_root("root1", "/root1/api/v1/upload").as_deref(),
+            Some("/api/v1/upload")
+        );
+        assert!(strip_path_root("root1", "/other/ws").is_none());
+
+        let key = derive_tunnel_auth_key("secret-key").unwrap();
+        let tok = tunnel_auth_token(&key, "ws", "GET", "/ws", 1_700_000_000);
+        assert!(tunnel_auth_verify(&key, 60, &tok, "ws", "GET", "/ws", 1_700_000_030));
+        assert!(tunnel_auth_verify(
+            &key,
+            60,
+            &format!("bearer {}", tok),
+            "ws",
+            "get",
+            "/ws",
+            1_700_000_030
+        ));
+        assert!(!tunnel_auth_verify(&key, 60, &tok, "ws", "GET", "/ws", 1_700_000_100));
+
+        let hdr = build_random_request_header("[2001:db8::1]:443", "sec1");
+        assert!(looks_like_http_request_start(&hdr));
+        assert!(validate_http_request_line(&hdr));
+        assert!(hdr.ends_with(b"\r\n\r\n"));
+    }
 
     #[test]
     fn test_call_tunnel_obfuscator_and_protocol() {

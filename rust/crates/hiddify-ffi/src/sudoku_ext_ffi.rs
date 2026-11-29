@@ -4,6 +4,11 @@ use hiddify_sudoku::call_tunnel::{
     decode_frame_spans, decode_vp8_config, derive_secret_from_join_link, encode_frame,
     encode_vp8_config, looks_like_relay_frame, TunnelObfuscator,
 };
+use hiddify_sudoku::httpmask::{
+    build_random_request_header, derive_tunnel_auth_key, join_path_root,
+    looks_like_http_request_start, normalize_path_root, strip_path_root, trim_port_for_host,
+    tunnel_auth_sign, tunnel_auth_token, tunnel_auth_verify, validate_http_request_line,
+};
 use hiddify_sudoku::kip::{
     decode_address_bytes, decode_kip_header, derive_psk_directional_bases,
     derive_session_directional_bases, encode_address, encode_kip_message, global_replay_allow,
@@ -498,4 +503,167 @@ pub unsafe extern "C" fn hiddify_kip_replay_allow(
         p.allow(&user, nonce, now_ns, ttl_ns as i128)
     };
     u8::from(ok)
+}
+
+// --- Sudoku HTTPMask FFI ---
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_httpmask_normalize_root(
+    ptr: *const u8,
+    len: usize,
+    out_buf: *mut HiddifyBuf,
+) {
+    let s = String::from_utf8_lossy(slice_from_raw(ptr, len));
+    *out_buf = HiddifyBuf::from_vec(normalize_path_root(&s).into_bytes());
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_httpmask_join_root(
+    root_ptr: *const u8,
+    root_len: usize,
+    path_ptr: *const u8,
+    path_len: usize,
+    out_buf: *mut HiddifyBuf,
+) {
+    let root = String::from_utf8_lossy(slice_from_raw(root_ptr, root_len));
+    let path = String::from_utf8_lossy(slice_from_raw(path_ptr, path_len));
+    *out_buf = HiddifyBuf::from_vec(join_path_root(&root, &path).into_bytes());
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_httpmask_strip_root(
+    root_ptr: *const u8,
+    root_len: usize,
+    full_ptr: *const u8,
+    full_len: usize,
+    out_buf: *mut HiddifyBuf,
+) -> u8 {
+    let root = String::from_utf8_lossy(slice_from_raw(root_ptr, root_len));
+    let full = String::from_utf8_lossy(slice_from_raw(full_ptr, full_len));
+    match strip_path_root(&root, &full) {
+        Some(stripped) => {
+            *out_buf = HiddifyBuf::from_vec(stripped.into_bytes());
+            1
+        }
+        None => {
+            *out_buf = HiddifyBuf::empty();
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_httpmask_auth_derive_key(
+    key_ptr: *const u8,
+    key_len: usize,
+    out_key: *mut u8,
+) -> u8 {
+    let key = String::from_utf8_lossy(slice_from_raw(key_ptr, key_len));
+    match derive_tunnel_auth_key(&key) {
+        Some(derived) => {
+            ptr::copy_nonoverlapping(derived.as_ptr(), out_key, 32);
+            1
+        }
+        None => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_httpmask_auth_sign(
+    auth_key_ptr: *const u8,
+    mode_ptr: *const u8,
+    mode_len: usize,
+    method_ptr: *const u8,
+    method_len: usize,
+    path_ptr: *const u8,
+    path_len: usize,
+    ts: i64,
+    out_sig: *mut u8,
+) {
+    let mut k = [0u8; 32];
+    k.copy_from_slice(slice_from_raw(auth_key_ptr, 32));
+    let mode = String::from_utf8_lossy(slice_from_raw(mode_ptr, mode_len));
+    let method = String::from_utf8_lossy(slice_from_raw(method_ptr, method_len));
+    let path = String::from_utf8_lossy(slice_from_raw(path_ptr, path_len));
+    let sig = tunnel_auth_sign(&k, &mode, &method, &path, ts);
+    ptr::copy_nonoverlapping(sig.as_ptr(), out_sig, 16);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_httpmask_auth_token(
+    auth_key_ptr: *const u8,
+    mode_ptr: *const u8,
+    mode_len: usize,
+    method_ptr: *const u8,
+    method_len: usize,
+    path_ptr: *const u8,
+    path_len: usize,
+    now_unix: i64,
+    out_tok: *mut HiddifyBuf,
+) {
+    let mut k = [0u8; 32];
+    k.copy_from_slice(slice_from_raw(auth_key_ptr, 32));
+    let mode = String::from_utf8_lossy(slice_from_raw(mode_ptr, mode_len));
+    let method = String::from_utf8_lossy(slice_from_raw(method_ptr, method_len));
+    let path = String::from_utf8_lossy(slice_from_raw(path_ptr, path_len));
+    let tok = tunnel_auth_token(&k, &mode, &method, &path, now_unix);
+    *out_tok = HiddifyBuf::from_vec(tok.into_bytes());
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_httpmask_auth_verify(
+    auth_key_ptr: *const u8,
+    skew_sec: i64,
+    val_ptr: *const u8,
+    val_len: usize,
+    mode_ptr: *const u8,
+    mode_len: usize,
+    method_ptr: *const u8,
+    method_len: usize,
+    path_ptr: *const u8,
+    path_len: usize,
+    now_unix: i64,
+) -> u8 {
+    let mut k = [0u8; 32];
+    k.copy_from_slice(slice_from_raw(auth_key_ptr, 32));
+    let val = String::from_utf8_lossy(slice_from_raw(val_ptr, val_len));
+    let mode = String::from_utf8_lossy(slice_from_raw(mode_ptr, mode_len));
+    let method = String::from_utf8_lossy(slice_from_raw(method_ptr, method_len));
+    let path = String::from_utf8_lossy(slice_from_raw(path_ptr, path_len));
+    u8::from(tunnel_auth_verify(
+        &k, skew_sec, &val, &mode, &method, &path, now_unix,
+    ))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_httpmask_looks_like_http(ptr: *const u8, len: usize) -> u8 {
+    u8::from(looks_like_http_request_start(slice_from_raw(ptr, len)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_httpmask_validate_req_line(ptr: *const u8, len: usize) -> u8 {
+    u8::from(validate_http_request_line(slice_from_raw(ptr, len)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_httpmask_random_req_header(
+    host_ptr: *const u8,
+    host_len: usize,
+    root_ptr: *const u8,
+    root_len: usize,
+    out_buf: *mut HiddifyBuf,
+) {
+    let host = String::from_utf8_lossy(slice_from_raw(host_ptr, host_len));
+    let root = String::from_utf8_lossy(slice_from_raw(root_ptr, root_len));
+    *out_buf = HiddifyBuf::from_vec(build_random_request_header(&host, &root));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_httpmask_trim_port(
+    host_ptr: *const u8,
+    host_len: usize,
+    out_buf: *mut HiddifyBuf,
+) {
+    let host = String::from_utf8_lossy(slice_from_raw(host_ptr, host_len));
+    *out_buf = HiddifyBuf::from_vec(trim_port_for_host(&host).as_bytes().to_vec());
 }

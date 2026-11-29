@@ -460,6 +460,69 @@ uintptr_t hiddify_kip_replay_new(void);
 void hiddify_kip_replay_free(uintptr_t handle);
 uint8_t hiddify_kip_replay_allow(uintptr_t handle, const uint8_t *user_ptr, size_t user_len, const uint8_t *nonce_ptr, int64_t now_sec, int32_t now_nsec, int64_t ttl_ns);
 
+void hiddify_httpmask_normalize_root(const uint8_t *ptr, size_t len, HiddifyBuf *out_buf);
+void hiddify_httpmask_join_root(const uint8_t *root_ptr, size_t root_len, const uint8_t *path_ptr, size_t path_len, HiddifyBuf *out_buf);
+uint8_t hiddify_httpmask_strip_root(const uint8_t *root_ptr, size_t root_len, const uint8_t *full_ptr, size_t full_len, HiddifyBuf *out_buf);
+uint8_t hiddify_httpmask_auth_derive_key(const uint8_t *key_ptr, size_t key_len, uint8_t *out_key);
+void hiddify_httpmask_auth_sign(const uint8_t *auth_key_ptr, const uint8_t *mode_ptr, size_t mode_len, const uint8_t *method_ptr, size_t method_len, const uint8_t *path_ptr, size_t path_len, int64_t ts, uint8_t *out_sig);
+void hiddify_httpmask_auth_token(const uint8_t *auth_key_ptr, const uint8_t *mode_ptr, size_t mode_len, const uint8_t *method_ptr, size_t method_len, const uint8_t *path_ptr, size_t path_len, int64_t now_unix, HiddifyBuf *out_tok);
+uint8_t hiddify_httpmask_auth_verify(const uint8_t *auth_key_ptr, int64_t skew_sec, const uint8_t *val_ptr, size_t val_len, const uint8_t *mode_ptr, size_t mode_len, const uint8_t *method_ptr, size_t method_len, const uint8_t *path_ptr, size_t path_len, int64_t now_unix);
+uint8_t hiddify_httpmask_looks_like_http(const uint8_t *ptr, size_t len);
+uint8_t hiddify_httpmask_validate_req_line(const uint8_t *ptr, size_t len);
+void hiddify_httpmask_random_req_header(const uint8_t *host_ptr, size_t host_len, const uint8_t *root_ptr, size_t root_len, HiddifyBuf *out_buf);
+void hiddify_httpmask_trim_port(const uint8_t *host_ptr, size_t host_len, HiddifyBuf *out_buf);
+
+// --- Report Sanitize, STUN & MASQUE/HTTP Capsule FFI ---
+void hiddify_sanitize_report_text(const uint8_t *ptr, size_t len, HiddifyBuf *out_buf);
+
+int32_t hiddify_tlsfragment_index_sni(const uint8_t *ptr, size_t len, size_t *out_index, size_t *out_length, size_t *out_ext_list_len_idx, HiddifyBuf *out_sni);
+int32_t hiddify_tlstricks_parse_range(const uint8_t *ptr, size_t len, int32_t *out_from, int32_t *out_to, HiddifyBuf *out_err);
+void hiddify_tlstricks_randomize_sni(const uint8_t *ptr, size_t len, HiddifyBuf *out_buf);
+int32_t hiddify_tlstricks_padding_len(int32_t min_len, int32_t max_len);
+
+typedef struct {
+    uint8_t valid;
+    uint8_t is_v6;
+    uint8_t ip[16];
+    uint16_t port;
+} CStunAddr;
+
+typedef struct {
+    CStunAddr xor_mapped;
+    CStunAddr mapped;
+    CStunAddr other;
+} CStunParsed;
+
+void hiddify_stun_new_txid(uint8_t *out_txid);
+void hiddify_stun_build_request(const uint8_t *txid_ptr, uint8_t has_change, uint8_t change_flags, HiddifyBuf *out_buf);
+uint8_t hiddify_stun_matches_txid(const uint8_t *pkt_ptr, size_t pkt_len, const uint8_t *txid_ptr);
+int32_t hiddify_stun_parse_response(const uint8_t *pkt_ptr, size_t pkt_len, const uint8_t *txid_ptr, CStunParsed *out_parsed, HiddifyBuf *out_err);
+
+size_t hiddify_quic_varint_len(uint64_t val);
+size_t hiddify_quic_put_varint(uint8_t *dst_ptr, size_t dst_len, uint64_t val);
+uint8_t hiddify_quic_decode_varint(const uint8_t *ptr, size_t len, uint64_t *out_val, size_t *out_consumed);
+void hiddify_masque_encode_capsule(uint64_t capsule_type, const uint8_t *ptr, size_t len, HiddifyBuf *out_buf);
+int32_t hiddify_masque_parse_addresses(const uint8_t *ptr, size_t len, HiddifyBuf *out_packed, HiddifyBuf *out_err);
+void hiddify_masque_encode_address_capsule(uint64_t capsule_type, const uint8_t *packed_ptr, size_t count, HiddifyBuf *out_buf);
+int32_t hiddify_masque_parse_routes(const uint8_t *ptr, size_t len, HiddifyBuf *out_packed, HiddifyBuf *out_err);
+void hiddify_masque_encode_route_capsule(const uint8_t *packed_ptr, size_t count, HiddifyBuf *out_buf);
+void hiddify_masque_ranges_from_prefixes(const uint8_t *packed_ptr, size_t count, uint8_t protocol, HiddifyBuf *out_packed_routes);
+
+typedef struct {
+    uint8_t matched;
+    uint8_t has_prefix;
+    uint8_t is_v6;
+    uint8_t prefix_addr[16];
+    uint8_t prefix_bits;
+    uint8_t protocol;
+    HiddifyBuf domain;
+} CMasqueScope;
+
+int32_t hiddify_masque_template_new(const uint8_t *path_ptr, size_t path_len, uintptr_t *out_handle, HiddifyBuf *out_err);
+void hiddify_masque_template_free(uintptr_t handle);
+void hiddify_masque_template_expand(uintptr_t handle, HiddifyBuf *out_buf);
+int32_t hiddify_masque_template_match(uintptr_t handle, const uint8_t *escaped_path_ptr, size_t escaped_path_len, const uint8_t *query_ptr, size_t query_len, CMasqueScope *out_scope, HiddifyBuf *out_err);
+
 #ifdef __cplusplus
 }
 #endif

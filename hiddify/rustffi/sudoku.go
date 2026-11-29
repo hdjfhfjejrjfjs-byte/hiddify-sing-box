@@ -580,3 +580,108 @@ func KIPReplayAllow(handle uintptr, userHash string, nonce [16]byte, nowSec int6
 		C.int64_t(ttlNs),
 	) != 0
 }
+
+// --- Sudoku HTTPMask ---
+
+func HTTPMaskNormalizeRoot(root string) string {
+	p, l := stringPtr(root)
+	var oBuf C.HiddifyBuf
+	C.hiddify_httpmask_normalize_root(p, l, &oBuf)
+	return takeString(oBuf)
+}
+
+func HTTPMaskJoinRoot(root, path string) string {
+	rp, rl := stringPtr(root)
+	pp, pl := stringPtr(path)
+	var oBuf C.HiddifyBuf
+	C.hiddify_httpmask_join_root(rp, rl, pp, pl, &oBuf)
+	return takeString(oBuf)
+}
+
+func HTTPMaskStripRoot(root, fullPath string) (string, bool) {
+	rp, rl := stringPtr(root)
+	fp, fl := stringPtr(fullPath)
+	var oBuf C.HiddifyBuf
+	ok := C.hiddify_httpmask_strip_root(rp, rl, fp, fl, &oBuf) != 0
+	return takeString(oBuf), ok
+}
+
+func HTTPMaskAuthDeriveKey(key string) ([32]byte, bool) {
+	var out [32]byte
+	p, l := stringPtr(key)
+	ok := C.hiddify_httpmask_auth_derive_key(p, l, (*C.uint8_t)(unsafe.Pointer(&out[0]))) != 0
+	return out, ok
+}
+
+func HTTPMaskAuthSign(authKey [32]byte, mode, method, path string, ts int64) [16]byte {
+	var out [16]byte
+	mop, mol := stringPtr(mode)
+	mep, mel := stringPtr(method)
+	pp, pl := stringPtr(path)
+	C.hiddify_httpmask_auth_sign(
+		(*C.uint8_t)(unsafe.Pointer(&authKey[0])),
+		mop, mol,
+		mep, mel,
+		pp, pl,
+		C.int64_t(ts),
+		(*C.uint8_t)(unsafe.Pointer(&out[0])),
+	)
+	return out
+}
+
+func HTTPMaskAuthToken(authKey [32]byte, mode, method, path string, nowUnix int64) string {
+	mop, mol := stringPtr(mode)
+	mep, mel := stringPtr(method)
+	pp, pl := stringPtr(path)
+	var oTok C.HiddifyBuf
+	C.hiddify_httpmask_auth_token(
+		(*C.uint8_t)(unsafe.Pointer(&authKey[0])),
+		mop, mol,
+		mep, mel,
+		pp, pl,
+		C.int64_t(nowUnix),
+		&oTok,
+	)
+	return takeString(oTok)
+}
+
+func HTTPMaskAuthVerify(authKey [32]byte, skewSec int64, val, mode, method, path string, nowUnix int64) bool {
+	vp, vl := stringPtr(val)
+	mop, mol := stringPtr(mode)
+	mep, mel := stringPtr(method)
+	pp, pl := stringPtr(path)
+	return C.hiddify_httpmask_auth_verify(
+		(*C.uint8_t)(unsafe.Pointer(&authKey[0])),
+		C.int64_t(skewSec),
+		vp, vl,
+		mop, mol,
+		mep, mel,
+		pp, pl,
+		C.int64_t(nowUnix),
+	) != 0
+}
+
+func HTTPMaskLooksLikeHTTP(peek4 []byte) bool {
+	p, l := slicePtr(peek4)
+	return C.hiddify_httpmask_looks_like_http(p, l) != 0
+}
+
+func HTTPMaskValidateReqLine(line []byte) bool {
+	p, l := slicePtr(line)
+	return C.hiddify_httpmask_validate_req_line(p, l) != 0
+}
+
+func HTTPMaskRandomReqHeader(host, pathRoot string) []byte {
+	hp, hl := stringPtr(host)
+	rp, rl := stringPtr(pathRoot)
+	var oBuf C.HiddifyBuf
+	C.hiddify_httpmask_random_req_header(hp, hl, rp, rl, &oBuf)
+	return takeBytes(oBuf)
+}
+
+func HTTPMaskTrimPort(host string) string {
+	hp, hl := stringPtr(host)
+	var oBuf C.HiddifyBuf
+	C.hiddify_httpmask_trim_port(hp, hl, &oBuf)
+	return takeString(oBuf)
+}

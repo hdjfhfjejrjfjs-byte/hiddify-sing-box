@@ -3,7 +3,6 @@ package http
 import (
 	std_bufio "bufio"
 	"context"
-	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -12,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing-box/hiddify/rustffi"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -32,61 +32,29 @@ func ReadVarint(reader *std_bufio.Reader) (uint64, int, error) {
 		return 0, 0, err
 	}
 	length := 1 << (first >> 6)
-	value := uint64(first & 0x3f)
+	var raw [8]byte
+	raw[0] = first
 	for i := 1; i < length; i++ {
-		var next byte
-		next, err = reader.ReadByte()
+		next, err := reader.ReadByte()
 		if err != nil {
 			return 0, 0, err
 		}
-		value = value<<8 | uint64(next)
+		raw[i] = next
 	}
-	return value, length, nil
+	val, n, _ := rustffi.QUICDecodeVarint(raw[:length])
+	return val, n, nil
 }
 
 func DecodeVarint(b []byte) (uint64, int, bool) {
-	if len(b) == 0 {
-		return 0, 0, false
-	}
-	length := 1 << (b[0] >> 6)
-	if len(b) < length {
-		return 0, 0, false
-	}
-	value := uint64(b[0] & 0x3f)
-	for i := 1; i < length; i++ {
-		value = value<<8 | uint64(b[i])
-	}
-	return value, length, true
+	return rustffi.QUICDecodeVarint(b)
 }
 
 func VarintLen(value uint64) int {
-	switch {
-	case value < 1<<6:
-		return 1
-	case value < 1<<14:
-		return 2
-	case value < 1<<30:
-		return 4
-	default:
-		return 8
-	}
+	return rustffi.QUICVarintLen(value)
 }
 
 func PutVarint(b []byte, value uint64) int {
-	switch VarintLen(value) {
-	case 1:
-		b[0] = byte(value)
-		return 1
-	case 2:
-		binary.BigEndian.PutUint16(b, uint16(value)|0x4000)
-		return 2
-	case 4:
-		binary.BigEndian.PutUint32(b, uint32(value)|0x80000000)
-		return 4
-	default:
-		binary.BigEndian.PutUint64(b, value|0xC000000000000000)
-		return 8
-	}
+	return rustffi.QUICPutVarint(b, value)
 }
 
 func readDatagramCapsule(reader *std_bufio.Reader, buffer *buf.Buffer) error {

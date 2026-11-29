@@ -48,17 +48,21 @@ do about it. Items marked **Required** break or misbehave until they are handled
   configs fail to load in the default build; keep the app from generating them, or build with the
   tag.
 - **Rust core static library (`libhiddify_rs.a`).** `common/tlsspoof` (ClientHello and TCP/IP wire
-  codec), `common/sniff` (stream and packet protocol sniffers), `common/ja3` (JA3 TLS ClientHello
-  fingerprinting), `common/srs` (`.srs` v1–v5 and zero-copy `SRSM` mmap codec),
+  codec), `common/tlsfragment` and `common/tls` `tls_tricks` (SNI offset indexer, mixed-case SNI,
+  and padding range helpers), `common/sniff` (stream and packet protocol sniffers), `common/ja3`
+  (JA3 TLS ClientHello fingerprinting), `common/stun` (RFC 5389/5780 STUN wire codec and
+  `XOR-MAPPED-ADDRESS` decoding), `common/srs` (`.srs` v1–v5 and zero-copy `SRSM` mmap codec),
   `common/convertor/adguard` and `common/geosite` (AdGuard rule compiler and Geosite binary codec),
-  `hiddify/rating` and `hiddify/edgescan` (score ordering, coprime IP space permutation, and compact
-  scan store codec), `protocol/vless/encryption` (ML-KEM-768 + X25519 PQ handshake, AEAD framing,
-  AES-256-CTR header obfuscation, and 0-RTT ticket store), `transport/v2raykcp/kcp` (mKCP segment
-  codec and ARQ send/receive state machines), `transport/simple-obfs` (HTTP and TLS simple-obfs
-  codecs), `transport/call/tunnel` (VP8 tunnel obfuscator and relay framing), and `transport/sudoku`
-  (`obfs/sudoku`, `crypto`, KIP control frames, address codec, session key derivation, and replay
-  protection) are implemented in the Cargo workspace under `rust/` and linked through
-  `hiddify/rustffi` (`CGO_ENABLED=1`).
+  `experimental/libbox` report sanitizer (linear-pass diagnostic text scrubber), `hiddify/rating`
+  and `hiddify/edgescan` (score ordering, coprime IP space permutation, and compact scan store
+  codec), `protocol/vless/encryption` (ML-KEM-768 + X25519 PQ handshake, AEAD framing, AES-256-CTR
+  header obfuscation, and 0-RTT ticket store), `transport/v2raykcp/kcp` (mKCP segment codec and ARQ
+  send/receive state machines), `transport/simple-obfs` (HTTP and TLS simple-obfs codecs),
+  `transport/http` and `transport/masque` (QUIC varints, HTTP/MASQUE Capsules, and URI templates),
+  `transport/call/tunnel` (VP8 tunnel obfuscator and relay framing), and `transport/sudoku`
+  (`obfs/sudoku`, `obfs/httpmask`, `crypto`, KIP control frames, address codec, session key
+  derivation, and replay protection) are implemented in the Cargo workspace under `rust/` and linked
+  through `hiddify/rustffi` (`CGO_ENABLED=1`).
   **Required:** build the Rust static libraries first (`make rust` or `./rust/build.sh all` on Apple
   for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`,
   and `x86_64-apple-ios`; `./rust/build.sh <target-triple>` elsewhere) before running `go build`,

@@ -292,6 +292,7 @@ version = "0.1.0"
 dependencies = [
  "hiddify-edgescan",
  "hiddify-kcp",
+ "hiddify-net",
  "hiddify-sniff",
  "hiddify-srs",
  "hiddify-sudoku",
@@ -303,6 +304,13 @@ dependencies = [
 [[package]]
 name = "hiddify-kcp"
 version = "0.1.0"
+
+[[package]]
+name = "hiddify-net"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+]
 
 [[package]]
 name = "hiddify-sniff"

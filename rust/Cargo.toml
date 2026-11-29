@@ -8,6 +8,7 @@ members = [
     "crates/hiddify-vless-enc",
     "crates/hiddify-kcp",
     "crates/hiddify-edgescan",
+    "crates/hiddify-net",
     "crates/hiddify-ffi",
 ]
 

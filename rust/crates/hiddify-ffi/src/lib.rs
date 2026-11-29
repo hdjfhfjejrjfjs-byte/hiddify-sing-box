@@ -22,7 +22,8 @@ use hiddify_sudoku::obfs::{
 use std::sync::Arc;
 use hiddify_tlsspoof::{
     apply_bsd_host_order_ipv4, encode_client_hello, encode_frame, encode_tcp_only,
-    encode_tcp_segment, parse_tcp_packet, Endpoint, FrameMode, SegmentParams,
+    encode_tcp_segment, index_tls_server_name, parse_tcp_packet, parse_tls_tricks_range,
+    random_padding_len, randomize_sni_case, Endpoint, FrameMode, SegmentParams,
 };
 
 pub mod vless_ffi;
@@ -37,6 +38,8 @@ pub mod sniff_ext_ffi;
 pub use sniff_ext_ffi::*;
 pub mod sudoku_ext_ffi;
 pub use sudoku_ext_ffi::*;
+pub mod net_ffi;
+pub use net_ffi::*;
 
 #[repr(C)]
 pub struct HiddifyBuf {
@@ -254,6 +257,61 @@ pub unsafe extern "C" fn hiddify_tlsspoof_parse_tcp(
         }
         None => -1,
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_tlsfragment_index_sni(
+    ptr: *const u8,
+    len: usize,
+    out_index: *mut usize,
+    out_length: *mut usize,
+    out_ext_list_len_idx: *mut usize,
+    out_sni: *mut HiddifyBuf,
+) -> i32 {
+    match index_tls_server_name(slice_from_raw(ptr, len)) {
+        Some(span) => {
+            *out_index = span.index;
+            *out_length = span.length;
+            *out_ext_list_len_idx = span.extensions_list_length_index;
+            *out_sni = HiddifyBuf::from_vec(span.server_name);
+            0
+        }
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_tlstricks_parse_range(
+    ptr: *const u8,
+    len: usize,
+    out_from: *mut i32,
+    out_to: *mut i32,
+    out_err: *mut HiddifyBuf,
+) -> i32 {
+    let s = String::from_utf8_lossy(slice_from_raw(ptr, len));
+    match parse_tls_tricks_range(&s) {
+        Ok((f, t)) => {
+            *out_from = f;
+            *out_to = t;
+            0
+        }
+        Err(e) => write_err(out_err, e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_tlstricks_randomize_sni(
+    ptr: *const u8,
+    len: usize,
+    out_buf: *mut HiddifyBuf,
+) {
+    let s = String::from_utf8_lossy(slice_from_raw(ptr, len));
+    *out_buf = HiddifyBuf::from_vec(randomize_sni_case(&s).into_bytes());
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_tlstricks_padding_len(min_len: i32, max_len: i32) -> i32 {
+    random_padding_len(min_len, max_len)
 }
 
 #[repr(C)]
