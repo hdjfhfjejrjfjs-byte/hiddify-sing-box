@@ -1,0 +1,8 @@
+[package]
+name = "hiddify-tlsspoof"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+getrandom = "0.2"
+libc = "0.2"

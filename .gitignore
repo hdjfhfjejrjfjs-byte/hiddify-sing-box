@@ -29,3 +29,5 @@ AGENTS.md
 !/CLAUDE.md
 !/AGENTS.md
 !/.claude/skills/
+/archive/
+/rust/target/

@@ -47,6 +47,15 @@ do about it. Items marked **Required** break or misbehave until they are handled
 - **Tailscale.** The core Makefile no longer lists `with_tailscale` (`573719dd5`), so `tailscale`
   configs fail to load in the default build; keep the app from generating them, or build with the
   tag.
+- **Rust core static library (`libhiddify_rs.a`).** `common/tlsspoof` (ClientHello and TCP/IP wire
+  codec), `common/sniff` (stream and packet protocol sniffers), `common/srs` (`.srs` v1–v5 and
+  zero-copy `SRSM` mmap codec), and `transport/sudoku` (`obfs/sudoku` and `crypto`) are implemented
+  in the Cargo workspace under `rust/` and linked through `hiddify/rustffi` (`CGO_ENABLED=1`).
+  **Required:** build the Rust static libraries first (`make rust` or `./rust/build.sh all` on Apple
+  for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`,
+  and `x86_64-apple-ios`; `./rust/build.sh <target-triple>` elsewhere) before running `go build`,
+  `go test`, or `gomobile bind`. `make build` and `make lib_apple` invoke `./rust/build.sh`
+  automatically.
 
 ## Configuration the app generates
 

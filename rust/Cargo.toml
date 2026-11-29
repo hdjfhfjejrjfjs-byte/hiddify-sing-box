@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hiddify-tlsspoof",
+    "crates/hiddify-sniff",
+    "crates/hiddify-srs",
+    "crates/hiddify-sudoku",
+    "crates/hiddify-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

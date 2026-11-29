@@ -1,0 +1,15 @@
+[package]
+name = "hiddify-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "hiddify_rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+hiddify-tlsspoof = { path = "../hiddify-tlsspoof" }
+hiddify-sniff = { path = "../hiddify-sniff" }
+hiddify-srs = { path = "../hiddify-srs" }
+hiddify-sudoku = { path = "../hiddify-sudoku" }
+libc = "0.2"

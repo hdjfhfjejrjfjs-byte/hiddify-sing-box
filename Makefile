@@ -15,9 +15,21 @@ PREFIX ?= $(shell go env GOPATH)
 SING_FFI ?= sing-ffi
 LIBBOX_FFI_CONFIG ?= ./experimental/libbox/ffi.json
 
-.PHONY: test release docs build schema
+.PHONY: test release docs build schema rust rust_host rust_macos rust_ios #H
 
-build:
+rust: #H
+	./rust/build.sh all #H
+
+rust_host: #H
+	./rust/build.sh host #H
+
+rust_macos: #H
+	./rust/build.sh macos #H
+
+rust_ios: #H
+	./rust/build.sh ios #H
+
+build: rust_host #H
 	export GOTOOLCHAIN=local && \
 	go build $(MAIN_PARAMS) $(MAIN)
 
@@ -247,7 +259,7 @@ test_stdio:
 lib_android:
 	go run ./cmd/internal/build_libbox -target android
 
-lib_apple:
+lib_apple: rust #H
 	go run ./cmd/internal/build_libbox -target apple
 
 lib_windows:
@@ -256,7 +268,7 @@ lib_windows:
 lib_android_new:
 	$(SING_FFI) generate --config $(LIBBOX_FFI_CONFIG) --platform-type android
 
-lib_apple_new:
+lib_apple_new: rust #H
 	$(SING_FFI) generate --config $(LIBBOX_FFI_CONFIG) --platform-type apple
 
 lib_install:

@@ -1,0 +1,10 @@
+[package]
+name = "hiddify-sniff"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
