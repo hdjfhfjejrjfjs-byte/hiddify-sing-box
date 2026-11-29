@@ -17,7 +17,7 @@
 	branch = dev
 [submodule "replace/sing-tun"]
 	path = replace/sing-tun
-	url = https://github.com/hiddify/sing-tun.git
+	url = https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git
 	branch = dev
 [submodule "replace/gvisor"]
 	path = replace/gvisor
