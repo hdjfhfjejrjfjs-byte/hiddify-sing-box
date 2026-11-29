@@ -9,6 +9,7 @@ pub mod domain;
 pub mod geosite;
 pub mod ipset;
 pub mod pattern;
+pub mod ruleset_eval;
 
 pub const SRS_MAGIC: [u8; 3] = [0x53, 0x52, 0x53];
 pub const SRSM_MAGIC: [u8; 4] = [0x53, 0x52, 0x53, 0x4D];

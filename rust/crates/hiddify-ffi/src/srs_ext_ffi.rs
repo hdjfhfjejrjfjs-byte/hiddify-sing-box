@@ -322,3 +322,89 @@ pub unsafe extern "C" fn hiddify_pattern_keyword_match_lower(
     let text = String::from_utf8_lossy(slice_from_raw(text_ptr, text_len));
     if m.is_match_lower(&text) { 1 } else { 0 }
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_srs_ruleset_compile(
+    spec_ptr: *const u8,
+    spec_len: usize,
+    out_handle: *mut usize,
+    out_err: *mut HiddifyBuf,
+) -> i32 {
+    let spec = slice_from_raw(spec_ptr, spec_len);
+    match hiddify_srs::ruleset_eval::compile_ruleset(spec) {
+        Ok(rs) => {
+            *out_handle = Box::into_raw(Box::new(rs)) as usize;
+            0
+        }
+        Err(e) => write_err(out_err, e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_srs_ruleset_free(handle: usize) {
+    if handle != 0 {
+        drop(Box::from_raw(
+            handle as *mut hiddify_srs::ruleset_eval::CompiledRuleSet,
+        ));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_srs_ruleset_match(
+    handle: usize,
+    input_ptr: *const u8,
+    input_len: usize,
+    out_deferred: *mut u8,
+) -> u8 {
+    if handle == 0 {
+        if !out_deferred.is_null() {
+            *out_deferred = 0;
+        }
+        return 0;
+    }
+    let rs = &*(handle as *const hiddify_srs::ruleset_eval::CompiledRuleSet);
+    let raw = slice_from_raw(input_ptr, input_len);
+    let Ok(input) = hiddify_srs::ruleset_eval::decode_match_input(raw) else {
+        if !out_deferred.is_null() {
+            *out_deferred = 0;
+        }
+        return 0;
+    };
+    let outcome = rs.match_any(&input);
+    if !out_deferred.is_null() {
+        *out_deferred = outcome.deferred_groups;
+    }
+    u8::from(outcome.matched)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_srs_ruleset_eval_merge(
+    handle: usize,
+    input_ptr: *const u8,
+    input_len: usize,
+    out_required: *mut u8,
+    out_satisfied: *mut u8,
+    out_deferred: *mut u8,
+) -> u8 {
+    if handle == 0 {
+        return 0;
+    }
+    let rs = &*(handle as *const hiddify_srs::ruleset_eval::CompiledRuleSet);
+    let raw = slice_from_raw(input_ptr, input_len);
+    let Ok(input) = hiddify_srs::ruleset_eval::decode_match_input(raw) else {
+        return 0;
+    };
+    let Some(outcome) = rs.eval_single_for_merge(&input) else {
+        return 0;
+    };
+    if !out_required.is_null() {
+        *out_required = outcome.required;
+    }
+    if !out_satisfied.is_null() {
+        *out_satisfied = outcome.satisfied;
+    }
+    if !out_deferred.is_null() {
+        *out_deferred = outcome.deferred_groups;
+    }
+    u8::from(outcome.items_matched)
+}

@@ -368,3 +368,57 @@ pub unsafe extern "C" fn hiddify_masque_template_match(
         Err(e) => write_err(out_err, e),
     }
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_windivert_encode_filter(
+    kind: u8,
+    packed_addrs_ptr: *const u8,
+    packed_addrs_len: usize,
+    port_a: u16,
+    port_b: u16,
+    out_flags: *mut u64,
+    out_bytecode: *mut HiddifyBuf,
+    out_err: *mut HiddifyBuf,
+) -> i32 {
+    use hiddify_net::windivert_filter::*;
+
+    let raw = slice_from_raw(packed_addrs_ptr, packed_addrs_len);
+    let mut addrs: Vec<&[u8]> = Vec::new();
+    let mut off = 0usize;
+    while off < raw.len() {
+        let alen = raw[off] as usize;
+        off += 1;
+        if off + alen > raw.len() {
+            return write_err(out_err, "windivert: filter: invalid address".to_string());
+        }
+        addrs.push(&raw[off..off + alen]);
+        off += alen;
+    }
+
+    let res = match kind {
+        KIND_REJECT => Ok(encode_reject()),
+        KIND_OUTBOUND_TCP => {
+            if addrs.len() != 2 {
+                Err("windivert: filter: invalid address port".to_string())
+            } else {
+                encode_outbound_tcp(addrs[0], port_a, addrs[1], port_b)
+            }
+        }
+        KIND_INBOUND_TCP_PORT_RANGE => encode_inbound_tcp_port_range(&addrs, port_a, port_b),
+        KIND_INBOUND_UDP_PORT_RANGE => encode_inbound_udp_port_range(&addrs, port_a, port_b),
+        KIND_INBOUND_ICMP_ECHO_REPLY => encode_inbound_icmp_echo_reply(&addrs),
+        KIND_INBOUND_ICMP_ERROR => encode_inbound_icmp_error(&addrs),
+        _ => Err("windivert: filter: unknown filter kind".to_string()),
+    };
+
+    match res {
+        Ok((bytes, flags)) => {
+            if !out_flags.is_null() {
+                *out_flags = flags;
+            }
+            *out_bytecode = HiddifyBuf::from_vec(bytes);
+            0
+        }
+        Err(e) => write_err(out_err, e),
+    }
+}

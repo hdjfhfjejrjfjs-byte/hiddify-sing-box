@@ -480,3 +480,377 @@ pub unsafe extern "C" fn hiddify_tun_parse_ts_opt(
         None => 0,
     }
 }
+
+// --- stack_go Rate Estimator, Frame Synthesis & Scoreboard/RTT FFI ---
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_tun_rate_descriptor_delivered(
+    desc_flags: *mut u16,
+    desc_sent_at: i32,
+    desc_delivered: u32,
+    desc_delivered_stamp: i32,
+    desc_first_sent_stamp: i32,
+    desc_end_offset: u64,
+    conn_first_sent_stamp: *mut i32,
+    sample: *mut hiddify_tun::tcp_rate::CTcpRateSample,
+) {
+    if desc_flags.is_null() || conn_first_sent_stamp.is_null() || sample.is_null() {
+        return;
+    }
+    hiddify_tun::tcp_rate::rate_descriptor_delivered(
+        &mut *desc_flags,
+        desc_sent_at,
+        desc_delivered,
+        desc_delivered_stamp,
+        desc_first_sent_stamp,
+        desc_end_offset,
+        &mut *conn_first_sent_stamp,
+        &mut *sample,
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_tun_rate_generate(
+    sample: *mut hiddify_tun::tcp_rate::CTcpRateSample,
+    conn_delivered: u32,
+    stamp: i32,
+    min_rtt_us: u32,
+    delivered: u32,
+    lost: u32,
+    sack_reneging: u8,
+    rate_delivered: *mut u32,
+    rate_interval_micros: *mut u32,
+    rate_app_limited: *mut u8,
+) {
+    if sample.is_null()
+        || rate_delivered.is_null()
+        || rate_interval_micros.is_null()
+        || rate_app_limited.is_null()
+    {
+        return;
+    }
+    let mut app_lim = *rate_app_limited != 0;
+    hiddify_tun::tcp_rate::rate_generate(
+        &mut *sample,
+        conn_delivered,
+        stamp,
+        min_rtt_us,
+        delivered,
+        lost,
+        sack_reneging != 0,
+        &mut *rate_delivered,
+        &mut *rate_interval_micros,
+        &mut app_lim,
+    );
+    *rate_app_limited = u8::from(app_lim);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_tun_encode_network_header(
+    pkt_ptr: *mut u8,
+    pkt_len: usize,
+    ip_version: u8,
+    protocol: u8,
+    src_ptr: *const u8,
+    src_len: usize,
+    dst_ptr: *const u8,
+    dst_len: usize,
+    transport_len: u16,
+    ident: u16,
+) -> u16 {
+    if pkt_ptr.is_null() || pkt_len == 0 {
+        return 0;
+    }
+    let pkt = std::slice::from_raw_parts_mut(pkt_ptr, pkt_len);
+    hiddify_tun::tcp_frame::encode_network_header(
+        pkt,
+        ip_version,
+        protocol,
+        slice_from_raw(src_ptr, src_len),
+        slice_from_raw(dst_ptr, dst_len),
+        transport_len,
+        ident,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_tun_encode_tcp_frame_headers(
+    pkt_ptr: *mut u8,
+    pkt_len: usize,
+    ip_version: u8,
+    src_ptr: *const u8,
+    src_len: usize,
+    dst_ptr: *const u8,
+    dst_len: usize,
+    src_port: u16,
+    dst_port: u16,
+    seq_num: u32,
+    ack_num: u32,
+    flags: u8,
+    window_size: u16,
+    payload_len: usize,
+    ident: u16,
+    ts_enabled: u8,
+    ts_val: u32,
+    ts_ecr: u32,
+    sack_starts: *const u64,
+    sack_ends: *const u64,
+    sack_count: usize,
+    client_isn: u32,
+    out_hdr_len: *mut usize,
+) -> u16 {
+    if pkt_ptr.is_null() || pkt_len == 0 {
+        if !out_hdr_len.is_null() {
+            *out_hdr_len = 0;
+        }
+        return 0;
+    }
+    let pkt = std::slice::from_raw_parts_mut(pkt_ptr, pkt_len);
+    let mut blocks = [(0u64, 0u64); hiddify_tun::tcp_frame::MAX_SACK_BLOCKS_SENT];
+    let n = sack_count.min(hiddify_tun::tcp_frame::MAX_SACK_BLOCKS_SENT);
+    if n > 0 && !sack_starts.is_null() && !sack_ends.is_null() {
+        let ss = std::slice::from_raw_parts(sack_starts, n);
+        let se = std::slice::from_raw_parts(sack_ends, n);
+        for i in 0..n {
+            blocks[i] = (ss[i], se[i]);
+        }
+    }
+    let (hdr_len, pseudo) = hiddify_tun::tcp_frame::encode_tcp_frame_headers(
+        pkt,
+        ip_version,
+        slice_from_raw(src_ptr, src_len),
+        slice_from_raw(dst_ptr, dst_len),
+        src_port,
+        dst_port,
+        seq_num,
+        ack_num,
+        flags,
+        window_size,
+        payload_len,
+        ident,
+        ts_enabled != 0,
+        ts_val,
+        ts_ecr,
+        &blocks[..n],
+        client_isn,
+    );
+    if !out_hdr_len.is_null() {
+        *out_hdr_len = hdr_len;
+    }
+    pseudo
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_tun_build_handshake_packet(
+    pkt_ptr: *mut u8,
+    pkt_len: usize,
+    ip_version: u8,
+    src_ptr: *const u8,
+    src_len: usize,
+    dst_ptr: *const u8,
+    dst_len: usize,
+    src_port: u16,
+    dst_port: u16,
+    seq_num: u32,
+    ack_num: u32,
+    flags: u8,
+    window_size: u16,
+    local_mss: u16,
+    ws_enabled: u8,
+    local_ws: u8,
+    sack_permitted: u8,
+    ts_enabled: u8,
+    ts_val: u32,
+    ts_ecr: u32,
+    ident: u16,
+) -> usize {
+    if pkt_ptr.is_null() || pkt_len == 0 {
+        return 0;
+    }
+    let pkt = std::slice::from_raw_parts_mut(pkt_ptr, pkt_len);
+    hiddify_tun::tcp_frame::build_handshake_packet(
+        pkt,
+        ip_version,
+        slice_from_raw(src_ptr, src_len),
+        slice_from_raw(dst_ptr, dst_len),
+        src_port,
+        dst_port,
+        seq_num,
+        ack_num,
+        flags,
+        window_size,
+        local_mss,
+        ws_enabled != 0,
+        local_ws,
+        sack_permitted != 0,
+        ts_enabled != 0,
+        ts_val,
+        ts_ecr,
+        ident,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_tun_build_no_flow_reset(
+    out_ptr: *mut u8,
+    out_len: usize,
+    ip_version: u8,
+    src_ptr: *const u8,
+    src_len: usize,
+    dst_ptr: *const u8,
+    dst_len: usize,
+    in_tcp_ptr: *const u8,
+    in_tcp_len: usize,
+    ident: u16,
+) -> usize {
+    if out_ptr.is_null() || out_len == 0 {
+        return 0;
+    }
+    let out = std::slice::from_raw_parts_mut(out_ptr, out_len);
+    hiddify_tun::tcp_frame::build_no_flow_reset(
+        out,
+        ip_version,
+        slice_from_raw(src_ptr, src_len),
+        slice_from_raw(dst_ptr, dst_len),
+        slice_from_raw(in_tcp_ptr, in_tcp_len),
+        ident,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_tun_parse_sack_blocks(
+    opt_ptr: *const u8,
+    opt_len: usize,
+    send_isn: u32,
+    send_unacked: u64,
+    out_starts: *mut i64,
+    out_ends: *mut i64,
+) -> usize {
+    let mut blocks = [(0i64, 0i64); hiddify_tun::tcp_frame::MAX_SACK_BLOCKS];
+    let n = hiddify_tun::tcp_frame::parse_sack_blocks(
+        slice_from_raw(opt_ptr, opt_len),
+        send_isn,
+        send_unacked,
+        &mut blocks,
+    );
+    if !out_starts.is_null() && !out_ends.is_null() {
+        for i in 0..n {
+            *out_starts.add(i) = blocks[i].0;
+            *out_ends.add(i) = blocks[i].1;
+        }
+    }
+    n
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_tun_select_sack_blocks(
+    raw_starts: *const i64,
+    raw_ends: *const i64,
+    raw_count: usize,
+    ack_offset: i64,
+    unacked: u64,
+    sent: u64,
+    out_is_dsack: *mut u8,
+    out_starts: *mut u64,
+    out_ends: *mut u64,
+) -> usize {
+    if raw_starts.is_null() || raw_ends.is_null() || raw_count == 0 {
+        if !out_is_dsack.is_null() {
+            *out_is_dsack = 0;
+        }
+        return 0;
+    }
+    let n = raw_count.min(hiddify_tun::tcp_frame::MAX_SACK_BLOCKS);
+    let mut raw = [(0i64, 0i64); hiddify_tun::tcp_frame::MAX_SACK_BLOCKS];
+    for i in 0..n {
+        raw[i] = (*raw_starts.add(i), *raw_ends.add(i));
+    }
+    let dsack = hiddify_tun::tcp_frame::is_duplicate_sack(&raw[..n], ack_offset);
+    if !out_is_dsack.is_null() {
+        *out_is_dsack = u8::from(dsack);
+    }
+    let slice = if dsack { &raw[1..n] } else { &raw[..n] };
+    let mut selected = [(0u64, 0u64); hiddify_tun::tcp_frame::MAX_SACK_BLOCKS];
+    let out_n = hiddify_tun::tcp_frame::select_sack_blocks(slice, unacked, sent, &mut selected);
+    if !out_starts.is_null() && !out_ends.is_null() {
+        for i in 0..out_n {
+            *out_starts.add(i) = selected[i].0;
+            *out_ends.add(i) = selected[i].1;
+        }
+    }
+    out_n
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_tun_encode_udp_header(
+    pkt_ptr: *mut u8,
+    pkt_len: usize,
+    ip_version: u8,
+    src_ptr: *const u8,
+    src_len: usize,
+    dst_ptr: *const u8,
+    dst_len: usize,
+    src_port: u16,
+    dst_port: u16,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    ident: u16,
+    checksum_offload: u8,
+) -> u8 {
+    if pkt_ptr.is_null() || pkt_len == 0 {
+        return 0;
+    }
+    let pkt = std::slice::from_raw_parts_mut(pkt_ptr, pkt_len);
+    u8::from(hiddify_tun::tcp_frame::encode_udp_packet_header(
+        pkt,
+        ip_version,
+        slice_from_raw(src_ptr, src_len),
+        slice_from_raw(dst_ptr, dst_len),
+        src_port,
+        dst_port,
+        slice_from_raw(payload_ptr, payload_len),
+        ident,
+        checksum_offload != 0,
+    ))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_tun_summarize_flight(
+    entries_ptr: *const hiddify_tun::tcp_ack_core::SentDescriptor,
+    entries_len: usize,
+    sack_permitted: u8,
+    reno_sacked: u32,
+    out_summary: *mut hiddify_tun::tcp_ack_core::FlightSummary,
+) {
+    if out_summary.is_null() {
+        return;
+    }
+    let slice = if entries_ptr.is_null() || entries_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(entries_ptr, entries_len)
+    };
+    *out_summary = hiddify_tun::tcp_ack_core::summarize_flight(
+        slice,
+        sack_permitted != 0,
+        reno_sacked,
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_tun_update_rtt_rto(
+    sequence_rtt_us: i64,
+    smoothed_rtt: *mut i32,
+    rtt_var: *mut i32,
+    rto: *mut i32,
+) {
+    if smoothed_rtt.is_null() || rtt_var.is_null() || rto.is_null() {
+        return;
+    }
+    hiddify_tun::tcp_ack_core::update_rtt_rto(
+        sequence_rtt_us,
+        &mut *smoothed_rtt,
+        &mut *rtt_var,
+        &mut *rto,
+    );
+}

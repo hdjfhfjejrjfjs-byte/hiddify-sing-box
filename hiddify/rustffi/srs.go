@@ -589,3 +589,47 @@ func (m *KeywordMatcher) MatchLower(text string) bool {
 	runtime.KeepAlive(m)
 	return matched
 }
+
+type CompiledRuleSet struct {
+	handle C.uintptr_t
+}
+
+func freeCompiledRuleSet(h uintptr) {
+	if h != 0 {
+		C.hiddify_srs_ruleset_free(C.uintptr_t(h))
+	}
+}
+
+func CompileRuleSet(encodedSpec []byte) (*CompiledRuleSet, error) {
+	ptr, n := slicePtr(encodedSpec)
+	var handle C.uintptr_t
+	var outErr C.HiddifyBuf
+	if C.hiddify_srs_ruleset_compile(ptr, n, &handle, &outErr) != 0 {
+		return nil, takeError(outErr, "compile ruleset failed")
+	}
+	rs := &CompiledRuleSet{handle: handle}
+	runtime.AddCleanup(rs, freeCompiledRuleSet, uintptr(handle))
+	return rs, nil
+}
+
+func (r *CompiledRuleSet) Match(encodedInput []byte) (matched bool, deferredGroups uint8) {
+	if r == nil || r.handle == 0 {
+		return false, 0
+	}
+	ptr, n := slicePtr(encodedInput)
+	var deferred C.uint8_t
+	ok := C.hiddify_srs_ruleset_match(r.handle, ptr, n, &deferred) != 0
+	runtime.KeepAlive(r)
+	return ok, uint8(deferred)
+}
+
+func (r *CompiledRuleSet) EvalMerge(encodedInput []byte) (itemsMatched bool, required uint8, satisfied uint8, deferred uint8) {
+	if r == nil || r.handle == 0 {
+		return false, 0, 0, 0
+	}
+	ptr, n := slicePtr(encodedInput)
+	var req, sat, def C.uint8_t
+	ok := C.hiddify_srs_ruleset_eval_merge(r.handle, ptr, n, &req, &sat, &def) != 0
+	runtime.KeepAlive(r)
+	return ok, uint8(req), uint8(sat), uint8(def)
+}

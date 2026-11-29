@@ -16,6 +16,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/kernelports"
 	"github.com/sagernet/sing-box/common/windivert"
+	"github.com/sagernet/sing-box/hiddify/rustffi" //H
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-tun/gtcpip"
@@ -403,20 +404,7 @@ func (b *backendWindows) divertLoop(d *diverter, kind divertKind, isV6 bool) {
 }
 
 func ipPacketLength(packet []byte) int {
-	switch header.IPVersion(packet) {
-	case header.IPv4Version:
-		if len(packet) < header.IPv4MinimumSize {
-			return 0
-		}
-		return int(header.IPv4(packet).TotalLength())
-	case header.IPv6Version:
-		if len(packet) < header.IPv6MinimumSize {
-			return 0
-		}
-		return header.IPv6MinimumSize + int(header.IPv6(packet).PayloadLength())
-	default:
-		return 0
-	}
+	return rustffi.BridgeIPPacketLength(packet) //H
 }
 
 func (b *backendWindows) classifyInbound(packet []byte, kind divertKind, isV6 bool) bool {
@@ -506,11 +494,7 @@ func (b *backendWindows) rewriteICMPErrorInner4(packet, inner []byte, portAddres
 	if !b.embeddedFlowActive(innerHdr.TransportProtocol(), transport, innerHdr.DestinationAddr(), false) {
 		return false
 	}
-	oldAddress := innerSource.As4()
-	newAddress := portAddress.As4()
-	innerHdr.SetSourceAddressWithChecksumUpdate(tcpip.AddrFrom4(newAddress))
-	adjustTransportChecksum(innerHdr.TransportProtocol(), transport, oldAddress[:], newAddress[:])
-	return true
+	return rustffi.BridgeRewriteICMPErrorInnerSource(inner, portAddress, false) //H
 }
 
 func (b *backendWindows) rewriteICMPErrorInner6(packet, inner []byte, portAddress netip.Addr) bool {
@@ -527,11 +511,7 @@ func (b *backendWindows) rewriteICMPErrorInner6(packet, inner []byte, portAddres
 	if !b.embeddedFlowActive(innerHdr.TransportProtocol(), transport, innerHdr.DestinationAddr(), true) {
 		return false
 	}
-	oldAddress := innerSource.As16()
-	newAddress := portAddress.As16()
-	innerHdr.SetSourceAddress(tcpip.AddrFrom16(newAddress))
-	adjustTransportChecksum(innerHdr.TransportProtocol(), transport, oldAddress[:], newAddress[:])
-	return true
+	return rustffi.BridgeRewriteICMPErrorInnerSource(inner, portAddress, true) //H
 }
 
 func (b *backendWindows) embeddedFlowActive(protocol tcpip.TransportProtocolNumber, transport []byte, remote netip.Addr, isV6 bool) bool {
@@ -880,67 +860,18 @@ type transportInfo struct {
 }
 
 func parseTransport(packet []byte, isV6 bool) (transportInfo, bool) {
-	if !isV6 {
-		if len(packet) < header.IPv4MinimumSize {
-			return transportInfo{}, false
-		}
-		ipHdr := header.IPv4(packet)
-		if !ipHdr.IsValid(len(packet)) {
-			return transportInfo{}, false
-		}
-		info := transportInfo{
-			protocol:   ipHdr.TransportProtocol(),
-			fragmented: ipHdr.More() || ipHdr.FragmentOffset() != 0,
-		}
-		if ipHdr.FragmentOffset() == 0 {
-			info.transport = ipHdr.Payload()
-		}
-		return info, true
-	}
-	if len(packet) < header.IPv6MinimumSize {
-		return transportInfo{}, false
-	}
-	ipHdr := header.IPv6(packet)
-	payloadLength := int(ipHdr.PayloadLength())
-	if payloadLength > len(packet)-header.IPv6MinimumSize {
-		return transportInfo{}, false
-	}
-	payload := packet[header.IPv6MinimumSize:][:payloadLength]
-	var info transportInfo
-	nextHeader := ipHdr.NextHeader()
-	offset := 0
-	for {
-		switch header.IPv6ExtensionHeaderIdentifier(nextHeader) {
-		case header.IPv6HopByHopOptionsExtHdrIdentifier, header.IPv6RoutingExtHdrIdentifier, header.IPv6DestinationOptionsExtHdrIdentifier:
-			if len(payload)-offset < 2 {
-				return transportInfo{}, false
-			}
-			extensionLength := (int(payload[offset+1]) + 1) * 8
-			if len(payload)-offset < extensionLength {
-				return transportInfo{}, false
-			}
-			nextHeader = payload[offset]
-			offset += extensionLength
-		case header.IPv6FragmentExtHdrIdentifier:
-			if len(payload)-offset < header.IPv6FragmentHeaderSize {
-				return transportInfo{}, false
-			}
-			fragmentHdr := header.IPv6Fragment(payload[offset : offset+header.IPv6FragmentHeaderSize])
-			info.fragmented = true
-			if fragmentHdr.FragmentOffset() != 0 {
-				info.protocol = fragmentHdr.TransportProtocol()
-				return info, true
-			}
-			nextHeader = fragmentHdr.NextHeader()
-			offset += header.IPv6FragmentHeaderSize
-		case header.IPv6NoNextHeaderIdentifier:
-			return transportInfo{}, false
-		default:
-			info.protocol = tcpip.TransportProtocolNumber(nextHeader)
-			info.transport = payload[offset:]
-			return info, true
-		}
-	}
+	proto, off, length, hasTransport, fragmented, ok := rustffi.BridgeParseTransport(packet, isV6) //H
+	if !ok { //H
+		return transportInfo{}, false //H
+	} //H
+	info := transportInfo{ //H
+		protocol:   tcpip.TransportProtocolNumber(proto), //H
+		fragmented: fragmented,                           //H
+	} //H
+	if hasTransport && off+length <= len(packet) { //H
+		info.transport = packet[off : off+length] //H
+	} //H
+	return info, true //H
 }
 
 func packetRemoteAddress(packet []byte, isV6, inbound bool) netip.Addr {
@@ -972,78 +903,9 @@ func icmpIdentifier(transport []byte, isV6 bool) (uint16, bool) {
 }
 
 func rewriteAddress(packet []byte, address netip.Addr, source bool) bool {
-	info, valid := parseTransport(packet, header.IPVersion(packet) == header.IPv6Version)
-	if !valid {
-		return false
-	}
-	return rewriteAddressWithInfo(packet, info, address, source)
+	return rustffi.BridgeRewriteAddress(packet, address, source) //H
 }
 
-func rewriteAddressWithInfo(packet []byte, info transportInfo, address netip.Addr, source bool) bool {
-	switch header.IPVersion(packet) {
-	case header.IPv4Version:
-		ipHdr := header.IPv4(packet)
-		newAddress := address.As4()
-		var oldAddress [4]byte
-		if source {
-			copy(oldAddress[:], ipHdr.SourceAddressSlice())
-		} else {
-			copy(oldAddress[:], ipHdr.DestinationAddressSlice())
-		}
-		if info.transport != nil {
-			adjustTransportChecksum(info.protocol, info.transport, oldAddress[:], newAddress[:])
-		}
-		if source {
-			ipHdr.SetSourceAddressWithChecksumUpdate(tcpip.AddrFrom4(newAddress))
-		} else {
-			ipHdr.SetDestinationAddressWithChecksumUpdate(tcpip.AddrFrom4(newAddress))
-		}
-		return true
-	case header.IPv6Version:
-		ipHdr := header.IPv6(packet)
-		newAddress := address.As16()
-		var oldAddress [16]byte
-		if source {
-			copy(oldAddress[:], ipHdr.SourceAddressSlice())
-			ipHdr.SetSourceAddress(tcpip.AddrFrom16(newAddress))
-		} else {
-			copy(oldAddress[:], ipHdr.DestinationAddressSlice())
-			ipHdr.SetDestinationAddress(tcpip.AddrFrom16(newAddress))
-		}
-		if info.transport != nil {
-			adjustTransportChecksum(info.protocol, info.transport, oldAddress[:], newAddress[:])
-		}
-		return true
-	default:
-		return false
-	}
-}
-
-func adjustTransportChecksum(protocol tcpip.TransportProtocolNumber, transport []byte, oldData, newData []byte) {
-	oldAddress := tcpip.AddrFromSlice(oldData)
-	newAddress := tcpip.AddrFromSlice(newData)
-	switch protocol {
-	case header.TCPProtocolNumber:
-		if len(transport) < header.TCPMinimumSize {
-			return
-		}
-		header.TCP(transport).UpdateChecksumPseudoHeaderAddress(oldAddress, newAddress, true)
-	case header.UDPProtocolNumber:
-		if len(transport) < header.UDPMinimumSize {
-			return
-		}
-		udpHdr := header.UDP(transport)
-		if udpHdr.Checksum() == 0 {
-			return
-		}
-		udpHdr.UpdateChecksumPseudoHeaderAddress(oldAddress, newAddress, true)
-		if udpHdr.Checksum() == 0 {
-			udpHdr.SetChecksum(0xffff)
-		}
-	case header.ICMPv6ProtocolNumber:
-		if len(transport) < header.ICMPv6MinimumSize {
-			return
-		}
-		header.ICMPv6(transport).UpdateChecksumPseudoHeaderAddress(oldAddress, newAddress)
-	}
+func rewriteAddressWithInfo(packet []byte, _ transportInfo, address netip.Addr, source bool) bool {
+	return rustffi.BridgeRewriteAddress(packet, address, source) //H
 }

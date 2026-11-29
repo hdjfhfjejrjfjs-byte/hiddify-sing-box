@@ -3,6 +3,7 @@ use std::ptr;
 use hiddify_wg::{
     allowedips::AllowedIpsCore,
     awg_tags::{generate_random_bytes, generate_random_junk, parse_magic_header, parse_tag_spec, TagPacketSpec},
+    batch::{wg_batch_decrypt, wg_batch_encrypt, WgBatchDecryptItem, WgBatchEncryptItem},
     build_fake_packets,
     cookie::{CookieCheckerCore, CookieGeneratorCore},
     expand_packet,
@@ -13,6 +14,7 @@ use hiddify_wg::{
     noise_kdf::{hmac1, hmac2, kdf1, kdf2, kdf3, x25519_public_key, x25519_shared_secret},
     obf::ObfChain,
     quic_client_initial_keys, quic_header_mask, quic_initial_packets, rand_between,
+    ratelimiter::Ratelimiter,
     replay::ReplayFilter,
     tai64n,
     transport::WgAead,
@@ -1126,4 +1128,81 @@ pub unsafe extern "C" fn hiddify_wg_awg_random_junk(
 #[no_mangle]
 pub unsafe extern "C" fn hiddify_wg_awg_random_bytes(size: usize, out_buf: *mut HiddifyBuf) {
     *out_buf = HiddifyBuf::from_vec(generate_random_bytes(size));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_batch_encrypt(
+    items: *mut WgBatchEncryptItem,
+    count: usize,
+) {
+    if items.is_null() || count == 0 {
+        return;
+    }
+    let slice = std::slice::from_raw_parts_mut(items, count);
+    wg_batch_encrypt(slice);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_batch_decrypt(
+    items: *mut WgBatchDecryptItem,
+    count: usize,
+) {
+    if items.is_null() || count == 0 {
+        return;
+    }
+    let slice = std::slice::from_raw_parts_mut(items, count);
+    wg_batch_decrypt(slice);
+}
+
+#[no_mangle]
+pub extern "C" fn hiddify_wg_ratelimiter_new() -> usize {
+    Box::into_raw(Box::new(Ratelimiter::new())) as usize
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_ratelimiter_free(handle: usize) {
+    if handle != 0 {
+        drop(Box::from_raw(handle as *mut Ratelimiter));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_ratelimiter_reset(handle: usize) {
+    if handle != 0 {
+        (*(handle as *const Ratelimiter)).reset();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_ratelimiter_allow(
+    handle: usize,
+    ip_ptr: *const u8,
+    ip_len: usize,
+    now_ns: i64,
+    out_first: *mut u8,
+) -> u8 {
+    if handle == 0 {
+        if !out_first.is_null() {
+            *out_first = 0;
+        }
+        return 0;
+    }
+    let ip = slice_from_raw(ip_ptr, ip_len);
+    let (allowed, first) = (*(handle as *const Ratelimiter)).allow(ip, now_ns);
+    if !out_first.is_null() {
+        *out_first = if first { 1 } else { 0 };
+    }
+    if allowed { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_ratelimiter_cleanup(handle: usize, now_ns: i64) -> u8 {
+    if handle == 0 {
+        return 1;
+    }
+    if (*(handle as *const Ratelimiter)).cleanup(now_ns) {
+        1
+    } else {
+        0
+    }
 }

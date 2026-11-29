@@ -11,6 +11,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/hiddify/rustffi" //H
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -18,6 +19,7 @@ import (
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
+	"github.com/sagernet/sing/service" //H
 	"github.com/sagernet/sing/service/filemanager"
 
 	"go4.org/netipx"
@@ -31,6 +33,7 @@ type LocalRuleSet struct {
 	tag        string
 	access     sync.RWMutex
 	rules      []adapter.HeadlessRule
+	rsCompiled *rustffi.CompiledRuleSet //H
 	metadata   adapter.RuleSetMetadata
 	fileFormat string
 	watcher    *fswatch.Watcher
@@ -141,8 +144,10 @@ func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
 	if err != nil {
 		return err
 	}
+	compiled, _ := compileHeadlessRulesToRust(headlessRules, service.FromContext[adapter.NetworkManager](s.ctx) != nil) //H
 	s.access.Lock()
 	s.rules = rules
+	s.rsCompiled = compiled //H
 	s.metadata = metadata
 	callbacks := s.callbacks.Array()
 	s.access.Unlock()
@@ -177,6 +182,7 @@ func (s *LocalRuleSet) DecRef() {
 func (s *LocalRuleSet) Cleanup() {
 	if s.refs.Load() == 0 {
 		s.rules = nil
+		s.rsCompiled = nil //H
 	}
 }
 
@@ -194,10 +200,18 @@ func (s *LocalRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSetU
 
 func (s *LocalRuleSet) Close() error {
 	s.rules = nil
+	s.rsCompiled = nil //H
 	return common.Close(common.PtrOrNil(s.watcher))
 }
 
 func (s *LocalRuleSet) Match(metadata *adapter.InboundContext) bool {
+	if s.rsCompiled != nil { //H
+		matched, deferred := s.rsCompiled.Match(encodeMatchInput(metadata)) //H
+		if matched { //H
+			metadata.DeferredIPCIDRMatchGroups |= deferred //H
+		} //H
+		return matched //H
+	} //H
 	return matchAnyHeadlessRule(s.rules, metadata)
 }
 

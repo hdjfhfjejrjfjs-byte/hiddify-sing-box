@@ -17,6 +17,7 @@ import "C"
 import (
 	"encoding/binary"
 	"errors"
+	"runtime"
 	"unsafe"
 )
 
@@ -494,6 +495,141 @@ func ffiTunTestTCP() error {
 	var tv, tecr C.uint32_t
 	if C.hiddify_tun_parse_ts_opt((*C.uint8_t)(unsafe.Pointer(&tsOpt[0])), C.size_t(len(tsOpt)), &tv, &tecr) == 0 || tv != 0x01020304 || tecr != 0x05060708 {
 		return errors.New("parse_ts_opt failed")
+	}
+	return nil
+}
+
+func ffiNewModulesTestAll() error {
+	// 1. WG batch encrypt/decrypt + ratelimiter
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	aead := C.hiddify_wg_aead_new((*C.uint8_t)(unsafe.Pointer(&key[0])))
+	defer C.hiddify_wg_aead_free(aead)
+
+	buf := make([]byte, 128)
+	plain := []byte("wg-batch-ffi-test")
+	copy(buf[16:], plain)
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinner.Pin(&buf[0])
+
+	enc := C.HiddifyWgEncryptItem{
+		aead_handle:  aead,
+		msg_type:     4,
+		remote_index: 99,
+		nonce:        7,
+		padding_size: ^C.size_t(0),
+		mtu:          1420,
+		src_ptr:      (*C.uint8_t)(unsafe.Pointer(&buf[16])),
+		src_len:      C.size_t(len(plain)),
+		dst_ptr:      (*C.uint8_t)(unsafe.Pointer(&buf[0])),
+		dst_cap:      C.size_t(len(buf)),
+	}
+	C.hiddify_wg_batch_encrypt(&enc, 1)
+	if enc.out_len <= 32 {
+		return errors.New("wg batch encrypt failed")
+	}
+	dec := C.HiddifyWgDecryptItem{
+		aead_handle: aead,
+		pkt_ptr:     (*C.uint8_t)(unsafe.Pointer(&buf[0])),
+		pkt_len:     C.size_t(enc.out_len),
+	}
+	C.hiddify_wg_batch_decrypt(&dec, 1)
+	if dec.out_len < C.ptrdiff_t(len(plain)) || dec.out_counter != 7 || string(buf[16:16+len(plain)]) != string(plain) {
+		return errors.New("wg batch decrypt mismatch")
+	}
+
+	rl := C.hiddify_wg_ratelimiter_new()
+	defer C.hiddify_wg_ratelimiter_free(rl)
+	ip4 := [4]byte{192, 0, 2, 1}
+	var first C.uint8_t
+	if C.hiddify_wg_ratelimiter_allow(rl, (*C.uint8_t)(unsafe.Pointer(&ip4[0])), 4, 10_000_000_000, &first) == 0 || first != 1 {
+		return errors.New("wg ratelimiter allow failed")
+	}
+	if C.hiddify_wg_ratelimiter_cleanup(rl, 12_000_000_000) == 0 {
+		return errors.New("wg ratelimiter cleanup failed")
+	}
+
+	// 2. OpenVPN pipeline encode/decode batch
+	km := make([]byte, 256)
+	for i := range km {
+		km[i] = byte(i)
+	}
+	cipherName := "AES-256-GCM"
+	var cAead, sAead C.uintptr_t
+	var oErr C.HiddifyBuf
+	if C.hiddify_ovpn_aead_new((*C.uint8_t)(unsafe.Pointer(&km[0])), 256, 0, (*C.uint8_t)(unsafe.Pointer(unsafe.StringData(cipherName))), C.size_t(len(cipherName)), 64, 60_000_000_000, &cAead, &oErr) != 0 {
+		return errors.New("ovpn client aead new failed")
+	}
+	defer C.hiddify_ovpn_aead_free(cAead)
+	if C.hiddify_ovpn_aead_new((*C.uint8_t)(unsafe.Pointer(&km[0])), 256, 1, (*C.uint8_t)(unsafe.Pointer(unsafe.StringData(cipherName))), C.size_t(len(cipherName)), 64, 60_000_000_000, &sAead, &oErr) != 0 {
+		return errors.New("ovpn server aead new failed")
+	}
+	defer C.hiddify_ovpn_aead_free(sAead)
+
+	aad := []byte{(9 << 3) | 1, 0, 0, 5}
+	pids := []C.uint32_t{1, 2}
+	var packedPayloads []byte
+	for _, msg := range []string{"ovpn-1", "ovpn-2"} {
+		packedPayloads = binary.LittleEndian.AppendUint32(packedPayloads, uint32(len(msg)))
+		packedPayloads = append(packedPayloads, msg...)
+	}
+	var encOut C.HiddifyBuf
+	if C.hiddify_ovpn_pipeline_encode_batch(1, cAead, 9, 1, (*C.uint8_t)(unsafe.Pointer(&aad[0])), 4, &pids[0], 2, (*C.uint8_t)(unsafe.Pointer(&packedPayloads[0])), C.size_t(len(packedPayloads)), &encOut, &oErr) != 0 {
+		return errors.New("ovpn pipeline encode failed")
+	}
+	encRaw := takeBuf(encOut)
+	if len(encRaw) < 4 || binary.LittleEndian.Uint32(encRaw[:4]) != 2 {
+		return errors.New("ovpn pipeline encode count mismatch")
+	}
+
+	// 3. MasterDnsVPN cache, mlq, frag, domain
+	ch := C.hiddify_md_cache_new(64, 3_600_000_000_000, 30_000_000_000)
+	defer C.hiddify_md_cache_free(ch)
+	ckey := "k1"
+	cdom := "example.com"
+	cresp := []byte{0x12, 0x34, 0x81, 0x80}
+	C.hiddify_md_cache_set_ready(ch, (*C.uint8_t)(unsafe.Pointer(unsafe.StringData(ckey))), 2, (*C.uint8_t)(unsafe.Pointer(unsafe.StringData(cdom))), C.size_t(len(cdom)), 1, 1, (*C.uint8_t)(unsafe.Pointer(&cresp[0])), 4, 1_000_000_000)
+	if C.hiddify_md_cache_total_count(ch) != 1 {
+		return errors.New("md cache total count mismatch")
+	}
+
+	mh := C.hiddify_md_mlq_new(8)
+	defer C.hiddify_md_mlq_free(mh)
+	C.hiddify_md_mlq_push(mh, 2, 100)
+	C.hiddify_md_mlq_push(mh, 0, 200)
+	var mk C.uint64_t
+	var mp C.int32_t
+	if C.hiddify_md_mlq_pop(mh, &mk, &mp) == 0 || mk != 200 || mp != 0 {
+		return errors.New("md mlq pop mismatch")
+	}
+
+	fh := C.hiddify_md_frag_new(8)
+	defer C.hiddify_md_frag_free(fh)
+	var fOut C.HiddifyBuf
+	p1 := []byte("abc")
+	p2 := []byte("def")
+	if C.hiddify_md_frag_collect(fh, 1, (*C.uint8_t)(unsafe.Pointer(&p1[0])), 3, 0, 2, 1_000, 10_000_000_000, &fOut) != 0 {
+		return errors.New("md frag should be incomplete")
+	}
+	if C.hiddify_md_frag_collect(fh, 1, (*C.uint8_t)(unsafe.Pointer(&p2[0])), 3, 1, 2, 2_000, 10_000_000_000, &fOut) != 1 || string(takeBuf(fOut)) != "abcdef" {
+		return errors.New("md frag reassembly mismatch")
+	}
+
+	// 4. sing-tun stack_go handshake + UDP header + RTT/RTO FFI
+	var hs [128]byte
+	src4 := [4]byte{10, 0, 0, 1}
+	dst4 := [4]byte{10, 0, 0, 2}
+	hsLen := C.hiddify_tun_build_handshake_packet((*C.uint8_t)(unsafe.Pointer(&hs[0])), 128, 4, (*C.uint8_t)(unsafe.Pointer(&src4[0])), 4, (*C.uint8_t)(unsafe.Pointer(&dst4[0])), 4, 443, 12345, 1000, 2001, 0x12, 65535, 1460, 1, 7, 1, 1, 10, 20, 1)
+	if hsLen != 60 {
+		return errors.New("tun handshake len mismatch")
+	}
+	var srtt, rttvar, rto C.int32_t = 0, 0, 1_000_000
+	C.hiddify_tun_update_rtt_rto(50_000, &srtt, &rttvar, &rto)
+	if srtt != 50_000 || rttvar != 25_000 || rto != 300_000 {
+		return errors.New("tun update_rtt_rto mismatch")
 	}
 	return nil
 }

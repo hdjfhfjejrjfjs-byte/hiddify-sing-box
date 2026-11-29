@@ -7,6 +7,7 @@ pub mod key_method;
 pub mod lzo;
 pub mod mss_clamp;
 pub mod packet;
+pub mod pipeline;
 pub mod reliable;
 pub mod replay;
 pub mod session_id_hmac;

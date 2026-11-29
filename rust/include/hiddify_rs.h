@@ -986,6 +986,37 @@ void hiddify_wg_awg_tag_generate(uintptr_t handle, uint64_t counter, int64_t now
 void hiddify_wg_awg_random_junk(size_t count, size_t min_size, size_t max_size, HiddifyBuf *out_packed);
 void hiddify_wg_awg_random_bytes(size_t size, HiddifyBuf *out_buf);
 
+typedef struct {
+    uintptr_t aead_handle;
+    uint32_t msg_type;
+    uint32_t remote_index;
+    uint64_t nonce;
+    size_t padding_size;
+    size_t mtu;
+    const uint8_t *src_ptr;
+    size_t src_len;
+    uint8_t *dst_ptr;
+    size_t dst_cap;
+    ptrdiff_t out_len;
+} HiddifyWgEncryptItem;
+
+typedef struct {
+    uintptr_t aead_handle;
+    uint8_t *pkt_ptr;
+    size_t pkt_len;
+    uint64_t out_counter;
+    ptrdiff_t out_len;
+} HiddifyWgDecryptItem;
+
+void hiddify_wg_batch_encrypt(HiddifyWgEncryptItem *items, size_t count);
+void hiddify_wg_batch_decrypt(HiddifyWgDecryptItem *items, size_t count);
+
+uintptr_t hiddify_wg_ratelimiter_new(void);
+void hiddify_wg_ratelimiter_free(uintptr_t handle);
+void hiddify_wg_ratelimiter_reset(uintptr_t handle);
+uint8_t hiddify_wg_ratelimiter_allow(uintptr_t handle, const uint8_t *ip_ptr, size_t ip_len, int64_t now_ns, uint8_t *out_first);
+uint8_t hiddify_wg_ratelimiter_cleanup(uintptr_t handle, int64_t now_ns);
+
 // --- VMess Crypto, Chunk Codecs, KDF & XUDP FFI ---
 void hiddify_vmess_kdf(const uint8_t *key_ptr, size_t key_len, const uint8_t *salt_ptr, size_t salt_len, const uint8_t *path_packed_ptr, size_t path_packed_len, uint8_t *out32);
 void hiddify_vmess_key(const uint8_t *user16, uint8_t *out16);
@@ -1130,6 +1161,9 @@ uintptr_t hiddify_ovpn_rel_in_new(void);
 void hiddify_ovpn_rel_in_free(uintptr_t handle);
 uint8_t hiddify_ovpn_rel_in_try_insert(uintptr_t handle, uint32_t packet_id);
 void hiddify_ovpn_rel_in_next_ordered(uintptr_t handle, HiddifyBuf *out_ids);
+
+int32_t hiddify_ovpn_pipeline_encode_batch(uint8_t codec_kind, uintptr_t codec_handle, uint8_t opcode, uint8_t key_id, const uint8_t *aad_ptr, size_t aad_len, const uint32_t *packet_ids_ptr, size_t count, const uint8_t *packed_payloads_ptr, size_t packed_payloads_len, HiddifyBuf *out_packed, HiddifyBuf *out_err);
+void hiddify_ovpn_pipeline_decode_batch(uint8_t codec_kind, uintptr_t codec_handle, uintptr_t framing_handle, uint16_t mss_clamp_size, int64_t now_ns, uint8_t stop_on_decode_err, const uint8_t *packed_inputs_ptr, size_t packed_inputs_len, HiddifyBuf *out_packed);
 
 // --- sing-tun L3/L4 Flow, Fragment, NAT, Rewrite & ICMP Error FFI ---
 typedef struct {
@@ -1335,6 +1369,110 @@ uint32_t hiddify_tun_bbr_min_tso_segs(uint64_t pacing_rate);
 uint32_t hiddify_tun_prr_reduce(uint32_t in_flight, uint32_t ssthresh, uint32_t prior_cwnd, uint32_t reduction_delivered, uint32_t reduction_out, uint32_t newly_acked_sacked, uint32_t newly_lost, uint8_t unacked_advanced, uint32_t cwnd_clamp);
 uint64_t hiddify_tun_pacing_rate(uint32_t mss, uint32_t cwnd, uint32_t ssthresh, uint32_t packets_out, int64_t smoothed_rtt_us);
 uint8_t hiddify_tun_parse_ts_opt(const uint8_t *opt_ptr, size_t opt_len, uint32_t *out_val, uint32_t *out_ecr);
+
+// --- WinDivert Filter & Bridge Packet FFI ---
+int32_t hiddify_windivert_encode_filter(uint8_t kind, const uint8_t *packed_addrs_ptr, size_t packed_addrs_len, uint16_t port_a, uint16_t port_b, uint64_t *out_flags, HiddifyBuf *out_bytecode, HiddifyBuf *out_err);
+void hiddify_bridge_fix_return_checksum(uint8_t *pkt_ptr, size_t pkt_len);
+size_t hiddify_bridge_ip_packet_length(const uint8_t *pkt_ptr, size_t pkt_len);
+uint8_t hiddify_bridge_parse_transport(const uint8_t *pkt_ptr, size_t pkt_len, uint8_t is_v6, uint8_t *out_protocol, size_t *out_offset, size_t *out_len, uint8_t *out_has_transport, uint8_t *out_fragmented);
+uint8_t hiddify_bridge_rewrite_address(uint8_t *pkt_ptr, size_t pkt_len, const uint8_t *addr_ptr, size_t addr_len, uint8_t is_source);
+uint8_t hiddify_bridge_rewrite_icmp_error_inner_source(uint8_t *inner_ptr, size_t inner_len, const uint8_t *port_addr_ptr, size_t port_addr_len, uint8_t is_v6);
+
+// --- Compiled RuleSet Evaluator FFI ---
+int32_t hiddify_srs_ruleset_compile(const uint8_t *spec_ptr, size_t spec_len, uintptr_t *out_handle, HiddifyBuf *out_err);
+void hiddify_srs_ruleset_free(uintptr_t handle);
+uint8_t hiddify_srs_ruleset_match(uintptr_t handle, const uint8_t *input_ptr, size_t input_len, uint8_t *out_deferred);
+uint8_t hiddify_srs_ruleset_eval_merge(uintptr_t handle, const uint8_t *input_ptr, size_t input_len, uint8_t *out_required, uint8_t *out_satisfied, uint8_t *out_deferred);
+
+// --- MasterDnsVPN Cache, MLQ, FragmentStore & DomainMatcher FFI ---
+uintptr_t hiddify_md_cache_new(size_t max_records, int64_t cache_ttl_ns, int64_t pending_timeout_ns);
+void hiddify_md_cache_free(uintptr_t handle);
+void hiddify_md_cache_patch_response(const uint8_t *resp_ptr, size_t resp_len, const uint8_t *query_ptr, size_t query_len, HiddifyBuf *out_buf);
+void hiddify_md_cache_lookup_or_create(uintptr_t handle, const uint8_t *key_ptr, size_t key_len, const uint8_t *domain_ptr, size_t domain_len, uint16_t qtype, uint16_t qclass, int64_t now_ns, uint8_t *out_status, uint8_t *out_dispatch, HiddifyBuf *out_resp);
+uint8_t hiddify_md_cache_get_ready(uintptr_t handle, const uint8_t *key_ptr, size_t key_len, const uint8_t *query_ptr, size_t query_len, int64_t now_ns, HiddifyBuf *out_resp);
+void hiddify_md_cache_set_ready(uintptr_t handle, const uint8_t *key_ptr, size_t key_len, const uint8_t *domain_ptr, size_t domain_len, uint16_t qtype, uint16_t qclass, const uint8_t *resp_ptr, size_t resp_len, int64_t now_ns);
+uint8_t hiddify_md_cache_snapshot(uintptr_t handle, const uint8_t *key_ptr, size_t key_len, HiddifyBuf *out_packed);
+uint8_t hiddify_md_cache_has_pending(uintptr_t handle);
+size_t hiddify_md_cache_total_count(uintptr_t handle);
+void hiddify_md_cache_clear_pending(uintptr_t handle);
+uint8_t hiddify_md_cache_encode_binary(uintptr_t handle, int64_t now_ns, size_t *out_count, HiddifyBuf *out_buf);
+void hiddify_md_cache_clear_dirty(uintptr_t handle);
+int32_t hiddify_md_cache_decode_binary(uintptr_t handle, const uint8_t *data_ptr, size_t data_len, int64_t now_ns, size_t *out_loaded, HiddifyBuf *out_err);
+
+uintptr_t hiddify_md_mlq_new(size_t initial_cap);
+void hiddify_md_mlq_free(uintptr_t handle);
+uint8_t hiddify_md_mlq_push(uintptr_t handle, int32_t priority, uint64_t key);
+uint8_t hiddify_md_mlq_pop(uintptr_t handle, uint64_t *out_key, int32_t *out_priority);
+uint8_t hiddify_md_mlq_peek(uintptr_t handle, uint64_t *out_key, int32_t *out_priority);
+uint8_t hiddify_md_mlq_peek_priority(uintptr_t handle, int32_t priority, uint64_t *out_key);
+uint8_t hiddify_md_mlq_remove(uintptr_t handle, uint64_t key);
+size_t hiddify_md_mlq_count(uintptr_t handle, int32_t priority);
+size_t hiddify_md_mlq_size(uintptr_t handle);
+int32_t hiddify_md_mlq_highest_priority(uintptr_t handle);
+void hiddify_md_mlq_keys_up_to(uintptr_t handle, int32_t max_priority, HiddifyBuf *out_keys);
+void hiddify_md_mlq_clear(uintptr_t handle, HiddifyBuf *out_keys);
+
+uintptr_t hiddify_md_frag_new(size_t capacity);
+void hiddify_md_frag_free(uintptr_t handle);
+uint8_t hiddify_md_frag_collect(uintptr_t handle, uint64_t key, const uint8_t *payload_ptr, size_t payload_len, uint8_t fragment_id, uint8_t total_fragments, int64_t now_ns, int64_t retention_ns, HiddifyBuf *out_buf);
+void hiddify_md_frag_purge(uintptr_t handle, int64_t now_ns, int64_t retention_ns);
+void hiddify_md_frag_remove(uintptr_t handle, uint64_t key);
+void hiddify_md_frag_keys(uintptr_t handle, HiddifyBuf *out_keys);
+
+uintptr_t hiddify_md_domain_new(const uint8_t *packed_domains_ptr, size_t packed_domains_len, size_t min_label_length);
+void hiddify_md_domain_free(uintptr_t handle);
+void hiddify_md_domain_list(uintptr_t handle, HiddifyBuf *out_packed);
+void hiddify_md_domain_match(uintptr_t handle, uint8_t has_question, const uint8_t *qname_ptr, size_t qname_len, uint16_t qtype, uint8_t *out_action, HiddifyBuf *out_packed);
+
+// --- stack_go TCP Rate Estimator, Frame Synthesis & Scoreboard/RTT FFI ---
+typedef struct {
+    int64_t delivered;
+    int64_t interval_micros;
+    int64_t send_interval_micros;
+    int64_t receive_interval_micros;
+    int64_t round_trip_micros;
+    uint32_t prior_delivered;
+    int32_t prior_stamp;
+    uint32_t prior_in_flight;
+    uint32_t acked_sacked;
+    uint32_t losses;
+    uint64_t last_end_offset;
+    uint8_t app_limited;
+    uint8_t retransmitted;
+    uint8_t ack_delayed;
+    uint8_t valid;
+    uint8_t _pad[4];
+} CTunRateSample;
+
+typedef struct {
+    uint64_t end_offset;
+    int32_t sent_at;
+    int32_t delivered_stamp;
+    int32_t first_sent_stamp;
+    uint32_t delivered;
+    uint16_t flags;
+    uint8_t _pad[2];
+} CTunSentDescriptor;
+
+typedef struct {
+    uint32_t packets_out;
+    uint32_t sacked_out;
+    uint32_t lost_out;
+    uint32_t retransmit_out;
+    uint32_t retransmitted;
+} CTunFlightSummary;
+
+void hiddify_tun_rate_descriptor_delivered(uint16_t *desc_flags, int32_t desc_sent_at, uint32_t desc_delivered, int32_t desc_delivered_stamp, int32_t desc_first_sent_stamp, uint64_t desc_end_offset, int32_t *conn_first_sent_stamp, CTunRateSample *sample);
+void hiddify_tun_rate_generate(CTunRateSample *sample, uint32_t conn_delivered, int32_t stamp, uint32_t min_rtt_us, uint32_t delivered, uint32_t lost, uint8_t sack_reneging, uint32_t *rate_delivered, uint32_t *rate_interval_micros, uint8_t *rate_app_limited);
+uint16_t hiddify_tun_encode_network_header(uint8_t *pkt_ptr, size_t pkt_len, uint8_t ip_version, uint8_t protocol, const uint8_t *src_ptr, size_t src_len, const uint8_t *dst_ptr, size_t dst_len, uint16_t transport_len, uint16_t ident);
+uint16_t hiddify_tun_encode_tcp_frame_headers(uint8_t *pkt_ptr, size_t pkt_len, uint8_t ip_version, const uint8_t *src_ptr, size_t src_len, const uint8_t *dst_ptr, size_t dst_len, uint16_t src_port, uint16_t dst_port, uint32_t seq_num, uint32_t ack_num, uint8_t flags, uint16_t window_size, size_t payload_len, uint16_t ident, uint8_t ts_enabled, uint32_t ts_val, uint32_t ts_ecr, const uint64_t *sack_starts, const uint64_t *sack_ends, size_t sack_count, uint32_t client_isn, size_t *out_hdr_len);
+size_t hiddify_tun_build_handshake_packet(uint8_t *pkt_ptr, size_t pkt_len, uint8_t ip_version, const uint8_t *src_ptr, size_t src_len, const uint8_t *dst_ptr, size_t dst_len, uint16_t src_port, uint16_t dst_port, uint32_t seq_num, uint32_t ack_num, uint8_t flags, uint16_t window_size, uint16_t local_mss, uint8_t ws_enabled, uint8_t local_ws, uint8_t sack_permitted, uint8_t ts_enabled, uint32_t ts_val, uint32_t ts_ecr, uint16_t ident);
+size_t hiddify_tun_build_no_flow_reset(uint8_t *out_ptr, size_t out_len, uint8_t ip_version, const uint8_t *src_ptr, size_t src_len, const uint8_t *dst_ptr, size_t dst_len, const uint8_t *in_tcp_ptr, size_t in_tcp_len, uint16_t ident);
+size_t hiddify_tun_parse_sack_blocks(const uint8_t *opt_ptr, size_t opt_len, uint32_t send_isn, uint64_t send_unacked, int64_t *out_starts, int64_t *out_ends);
+size_t hiddify_tun_select_sack_blocks(const int64_t *raw_starts, const int64_t *raw_ends, size_t raw_count, int64_t ack_offset, uint64_t unacked, uint64_t sent, uint8_t *out_is_dsack, uint64_t *out_starts, uint64_t *out_ends);
+uint8_t hiddify_tun_encode_udp_header(uint8_t *pkt_ptr, size_t pkt_len, uint8_t ip_version, const uint8_t *src_ptr, size_t src_len, const uint8_t *dst_ptr, size_t dst_len, uint16_t src_port, uint16_t dst_port, const uint8_t *payload_ptr, size_t payload_len, uint16_t ident, uint8_t checksum_offload);
+void hiddify_tun_summarize_flight(const CTunSentDescriptor *entries_ptr, size_t entries_len, uint8_t sack_permitted, uint32_t reno_sacked, CTunFlightSummary *out_summary);
+void hiddify_tun_update_rtt_rto(int64_t sequence_rtt_us, int32_t *smoothed_rtt, int32_t *rtt_var, int32_t *rto);
 
 #ifdef __cplusplus
 }

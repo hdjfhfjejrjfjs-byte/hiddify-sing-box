@@ -1,4 +1,5 @@
 pub mod arena;
+pub mod bridge_pkt;
 pub mod checksum;
 pub mod flow_fragment;
 pub mod flow_nat;
@@ -6,6 +7,9 @@ pub mod flow_parse;
 pub mod flow_rewrite;
 pub mod icmp_error;
 pub mod ring;
+pub mod tcp_ack_core;
 pub mod tcp_cong;
+pub mod tcp_frame;
+pub mod tcp_rate;
 pub mod tcp_wire;
 pub mod wheel;

@@ -689,3 +689,87 @@ pub unsafe extern "C" fn hiddify_tun_build_icmp_error_direct(
         *out_buf = HiddifyBuf::from_vec(build_icmpv6_error_direct(pkt, error_type, &s6, mtu, headroom));
     }
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_bridge_fix_return_checksum(pkt_ptr: *mut u8, pkt_len: usize) {
+    if pkt_ptr.is_null() || pkt_len == 0 {
+        return;
+    }
+    let pkt = std::slice::from_raw_parts_mut(pkt_ptr, pkt_len);
+    hiddify_tun::bridge_pkt::fix_return_checksum(pkt);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_bridge_ip_packet_length(pkt_ptr: *const u8, pkt_len: usize) -> usize {
+    hiddify_tun::bridge_pkt::ip_packet_length(slice_from_raw(pkt_ptr, pkt_len))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_bridge_parse_transport(
+    pkt_ptr: *const u8,
+    pkt_len: usize,
+    is_v6: u8,
+    out_protocol: *mut u8,
+    out_offset: *mut usize,
+    out_len: *mut usize,
+    out_has_transport: *mut u8,
+    out_fragmented: *mut u8,
+) -> u8 {
+    match hiddify_tun::bridge_pkt::parse_transport(slice_from_raw(pkt_ptr, pkt_len), is_v6 != 0) {
+        Some(meta) => {
+            if !out_protocol.is_null() {
+                *out_protocol = meta.protocol;
+            }
+            if !out_offset.is_null() {
+                *out_offset = meta.transport_offset;
+            }
+            if !out_len.is_null() {
+                *out_len = meta.transport_len;
+            }
+            if !out_has_transport.is_null() {
+                *out_has_transport = u8::from(meta.has_transport);
+            }
+            if !out_fragmented.is_null() {
+                *out_fragmented = u8::from(meta.fragmented);
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_bridge_rewrite_address(
+    pkt_ptr: *mut u8,
+    pkt_len: usize,
+    addr_ptr: *const u8,
+    addr_len: usize,
+    is_source: u8,
+) -> u8 {
+    if pkt_ptr.is_null() || pkt_len == 0 {
+        return 0;
+    }
+    let pkt = std::slice::from_raw_parts_mut(pkt_ptr, pkt_len);
+    let addr = slice_from_raw(addr_ptr, addr_len);
+    u8::from(hiddify_tun::bridge_pkt::rewrite_address(pkt, addr, is_source != 0))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_bridge_rewrite_icmp_error_inner_source(
+    inner_ptr: *mut u8,
+    inner_len: usize,
+    port_addr_ptr: *const u8,
+    port_addr_len: usize,
+    is_v6: u8,
+) -> u8 {
+    if inner_ptr.is_null() || inner_len == 0 {
+        return 0;
+    }
+    let inner = std::slice::from_raw_parts_mut(inner_ptr, inner_len);
+    let addr = slice_from_raw(port_addr_ptr, port_addr_len);
+    u8::from(hiddify_tun::bridge_pkt::rewrite_icmp_error_inner_source(
+        inner,
+        addr,
+        is_v6 != 0,
+    ))
+}

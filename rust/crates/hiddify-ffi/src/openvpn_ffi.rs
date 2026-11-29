@@ -1407,3 +1407,108 @@ pub unsafe extern "C" fn hiddify_ovpn_rel_in_next_ordered(
     let ready = (*(handle as *mut IncomingReliableState)).next_ordered_sequence();
     *out_ids = pack_u32_slice(&ready);
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_pipeline_encode_batch(
+    codec_kind: u8,
+    codec_handle: usize,
+    opcode: u8,
+    key_id: u8,
+    aad_ptr: *const u8,
+    aad_len: usize,
+    packet_ids_ptr: *const u32,
+    count: usize,
+    packed_payloads_ptr: *const u8,
+    packed_payloads_len: usize,
+    out_packed: *mut HiddifyBuf,
+    out_err: *mut HiddifyBuf,
+) -> i32 {
+    let aad = slice_from_raw(aad_ptr, aad_len);
+    let pids = if packet_ids_ptr.is_null() || count == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(packet_ids_ptr, count)
+    };
+    let packed = slice_from_raw(packed_payloads_ptr, packed_payloads_len);
+    let mut payloads: Vec<&[u8]> = Vec::with_capacity(count);
+    let mut off = 0usize;
+    for _ in 0..count {
+        if off + 4 > packed.len() {
+            return write_err(out_err, "truncated packed payloads".to_string());
+        }
+        let plen = u32::from_le_bytes(packed[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + plen > packed.len() {
+            return write_err(out_err, "truncated packed payload body".to_string());
+        }
+        payloads.push(&packed[off..off + plen]);
+        off += plen;
+    }
+    match hiddify_openvpn::pipeline::encode_batch(
+        codec_kind,
+        codec_handle,
+        opcode,
+        key_id,
+        aad,
+        pids,
+        &payloads,
+    ) {
+        Ok(entries) => {
+            *out_packed = HiddifyBuf::from_vec(hiddify_openvpn::pipeline::pack_encoded_batch(&entries));
+            0
+        }
+        Err(e) => write_err(out_err, e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_pipeline_decode_batch(
+    codec_kind: u8,
+    codec_handle: usize,
+    framing_handle: usize,
+    mss_clamp_size: u16,
+    now_ns: i64,
+    stop_on_decode_err: u8,
+    packed_inputs_ptr: *const u8,
+    packed_inputs_len: usize,
+    out_packed: *mut HiddifyBuf,
+) {
+    let packed = slice_from_raw(packed_inputs_ptr, packed_inputs_len);
+    if packed.len() < 4 {
+        *out_packed = HiddifyBuf::from_vec(0u32.to_le_bytes().to_vec());
+        return;
+    }
+    let count = u32::from_le_bytes(packed[0..4].try_into().unwrap()) as usize;
+    let mut inputs: Vec<(&[u8], &[u8])> = Vec::with_capacity(count.min(1024));
+    let mut off = 4usize;
+    for _ in 0..count {
+        if off + 5 > packed.len() {
+            break;
+        }
+        let aad_len = packed[off] as usize;
+        off += 1;
+        if off + aad_len + 4 > packed.len() {
+            break;
+        }
+        let aad = &packed[off..off + aad_len];
+        off += aad_len;
+        let plen = u32::from_le_bytes(packed[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + plen > packed.len() {
+            break;
+        }
+        let payload = &packed[off..off + plen];
+        off += plen;
+        inputs.push((aad, payload));
+    }
+    let entries = hiddify_openvpn::pipeline::decode_batch(
+        codec_kind,
+        codec_handle,
+        framing_handle,
+        mss_clamp_size,
+        now_ns,
+        stop_on_decode_err != 0,
+        &inputs,
+    );
+    *out_packed = HiddifyBuf::from_vec(hiddify_openvpn::pipeline::pack_decoded_batch(&entries));
+}
