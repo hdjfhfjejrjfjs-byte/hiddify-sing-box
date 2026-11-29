@@ -25,6 +25,19 @@ use hiddify_tlsspoof::{
     encode_tcp_segment, parse_tcp_packet, Endpoint, FrameMode, SegmentParams,
 };
 
+pub mod vless_ffi;
+pub use vless_ffi::*;
+pub mod kcp_ffi;
+pub use kcp_ffi::*;
+pub mod edgescan_ffi;
+pub use edgescan_ffi::*;
+pub mod srs_ext_ffi;
+pub use srs_ext_ffi::*;
+pub mod sniff_ext_ffi;
+pub use sniff_ext_ffi::*;
+pub mod sudoku_ext_ffi;
+pub use sudoku_ext_ffi::*;
+
 #[repr(C)]
 pub struct HiddifyBuf {
     pub ptr: *mut u8,
@@ -59,7 +72,7 @@ pub unsafe extern "C" fn hiddify_rs_buf_free(buf: HiddifyBuf) {
     }
 }
 
-unsafe fn slice_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+pub(crate) unsafe fn slice_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     if ptr.is_null() || len == 0 {
         &[]
     } else {
@@ -67,7 +80,7 @@ unsafe fn slice_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     }
 }
 
-unsafe fn write_err(out_err: *mut HiddifyBuf, msg: String) -> i32 {
+pub(crate) unsafe fn write_err(out_err: *mut HiddifyBuf, msg: String) -> i32 {
     if !out_err.is_null() {
         *out_err = HiddifyBuf::from_vec(msg.into_bytes());
     }
@@ -307,9 +320,9 @@ pub unsafe extern "C" fn hiddify_sniff_run(
 
 pub type CReadCallback = unsafe extern "C" fn(ctx: usize, dst: *mut u8, len: usize) -> isize;
 
-struct CbReader {
-    ctx: usize,
-    cb: CReadCallback,
+pub(crate) struct CbReader {
+    pub(crate) ctx: usize,
+    pub(crate) cb: CReadCallback,
 }
 
 impl Read for CbReader {

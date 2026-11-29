@@ -1,6 +1,7 @@
 pub mod dns;
 pub mod ja3;
 pub mod quic;
+pub mod simple_obfs;
 
 use dns::{sniff_dns_packet, sniff_dns_stream, DnsResult};
 pub use quic::sniff_quic;

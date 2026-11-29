@@ -318,3 +318,194 @@ func SRSReadRouteAddressSet(r io.Reader) ([]netip.Prefix, []netip.Prefix, error)
 	}
 	return unpackPrefixes(takeBytes(outInc)), unpackPrefixes(takeBytes(outExc)), nil
 }
+
+// --- AdGuard & Geosite FFI ---
+
+type AdGuardParsedResult struct {
+	AllRawDomains               bool
+	RawDomains                  []string
+	ImportantDomain             []string
+	ImportantDomainRegex        []string
+	ImportantExcludeDomain      []string
+	ImportantExcludeDomainRegex []string
+	Domain                      []string
+	DomainRegex                 []string
+	ExcludeDomain               []string
+	ExcludeDomainRegex          []string
+	ValidLines                  int
+	IgnoredLines                int
+}
+
+func unpackStrGroup(r []byte) ([]string, []byte) {
+	cnt := int(binary.NativeEndian.Uint32(r[:4]))
+	r = r[4:]
+	if cnt == 0 {
+		return nil, r
+	}
+	out := make([]string, cnt)
+	for i := range cnt {
+		n := int(binary.NativeEndian.Uint32(r[:4]))
+		r = r[4:]
+		out[i] = string(r[:n])
+		r = r[n:]
+	}
+	return out, r
+}
+
+func appendStrGroup(b []byte, items []string) []byte {
+	b = binary.NativeEndian.AppendUint32(b, uint32(len(items)))
+	for _, s := range items {
+		b = binary.NativeEndian.AppendUint32(b, uint32(len(s)))
+		b = append(b, s...)
+	}
+	return b
+}
+
+func AdGuardToOptions(content []byte) (*AdGuardParsedResult, error) {
+	ptr, n := slicePtr(content)
+	var outPacked, outErr C.HiddifyBuf
+	var cValid, cIgnored C.size_t
+	rc := C.hiddify_adguard_to_options(ptr, n, &outPacked, &cValid, &cIgnored, &outErr)
+	if rc != 0 {
+		return nil, takeError(outErr, "adguard parse failed")
+	}
+	raw := takeBytes(outPacked)
+	res := &AdGuardParsedResult{
+		ValidLines:   int(cValid),
+		IgnoredLines: int(cIgnored),
+	}
+	r := raw[1:]
+	if raw[0] != 0 {
+		res.AllRawDomains = true
+		res.RawDomains, _ = unpackStrGroup(r)
+		return res, nil
+	}
+	res.ImportantDomain, r = unpackStrGroup(r)
+	res.ImportantDomainRegex, r = unpackStrGroup(r)
+	res.ImportantExcludeDomain, r = unpackStrGroup(r)
+	res.ImportantExcludeDomainRegex, r = unpackStrGroup(r)
+	res.Domain, r = unpackStrGroup(r)
+	res.DomainRegex, r = unpackStrGroup(r)
+	res.ExcludeDomain, r = unpackStrGroup(r)
+	res.ExcludeDomainRegex, _ = unpackStrGroup(r)
+	return res, nil
+}
+
+func AdGuardFromOptions(
+	importantDomain, importantDomainRegex, importantExcludeDomain, importantExcludeDomainRegex,
+	domain, domainRegex, excludeDomain, excludeDomainRegex []string,
+) []byte {
+	var b []byte
+	b = appendStrGroup(b, importantDomain)
+	b = appendStrGroup(b, importantDomainRegex)
+	b = appendStrGroup(b, importantExcludeDomain)
+	b = appendStrGroup(b, importantExcludeDomainRegex)
+	b = appendStrGroup(b, domain)
+	b = appendStrGroup(b, domainRegex)
+	b = appendStrGroup(b, excludeDomain)
+	b = appendStrGroup(b, excludeDomainRegex)
+	ptr, n := slicePtr(b)
+	var outBuf C.HiddifyBuf
+	C.hiddify_adguard_from_options(ptr, n, &outBuf)
+	return takeBytes(outBuf)
+}
+
+type GeositeEntryMeta struct {
+	Code   string
+	Index  int
+	Length int
+}
+
+type GeositeRawItem struct {
+	Type  uint8
+	Value string
+}
+
+func GeositeReadMetadata(r io.Reader) (int64, []GeositeEntryMeta, error) {
+	h := cgo.NewHandle(r)
+	defer h.Delete()
+	var cMetaOff C.uint64_t
+	var outPacked, outErr C.HiddifyBuf
+	rc := C.hiddify_geosite_read_metadata_cb(C.uintptr_t(h), C.CReadCallback(C.hiddifyGoRead), &cMetaOff, &outPacked, &outErr)
+	if rc != 0 {
+		return 0, nil, takeError(outErr, "geosite read metadata failed")
+	}
+	b := takeBytes(outPacked)
+	cnt := int(binary.NativeEndian.Uint32(b[:4]))
+	b = b[4:]
+	entries := make([]GeositeEntryMeta, cnt)
+	for i := range cnt {
+		cLen := int(binary.NativeEndian.Uint32(b[:4]))
+		b = b[4:]
+		code := string(b[:cLen])
+		b = b[cLen:]
+		idx := int(binary.NativeEndian.Uint64(b[:8]))
+		length := int(binary.NativeEndian.Uint64(b[8:16]))
+		b = b[16:]
+		entries[i] = GeositeEntryMeta{Code: code, Index: idx, Length: length}
+	}
+	return int64(cMetaOff), entries, nil
+}
+
+func GeositeReadItems(r io.Reader, count int) ([]GeositeRawItem, error) {
+	if count == 0 {
+		return nil, nil
+	}
+	h := cgo.NewHandle(r)
+	defer h.Delete()
+	var outPacked, outErr C.HiddifyBuf
+	rc := C.hiddify_geosite_read_items_cb(C.uintptr_t(h), C.CReadCallback(C.hiddifyGoRead), C.size_t(count), &outPacked, &outErr)
+	if rc != 0 {
+		return nil, takeError(outErr, "geosite read items failed")
+	}
+	b := takeBytes(outPacked)
+	cnt := int(binary.NativeEndian.Uint32(b[:4]))
+	b = b[4:]
+	items := make([]GeositeRawItem, cnt)
+	for i := range cnt {
+		t := b[0]
+		vLen := int(binary.NativeEndian.Uint32(b[1:5]))
+		b = b[5:]
+		val := string(b[:vLen])
+		b = b[vLen:]
+		items[i] = GeositeRawItem{Type: t, Value: val}
+	}
+	return items, nil
+}
+
+func GeositeWriteAll(domains map[string][]GeositeRawItem) []byte {
+	var b []byte
+	b = binary.NativeEndian.AppendUint32(b, uint32(len(domains)))
+	for code, items := range domains {
+		b = binary.NativeEndian.AppendUint32(b, uint32(len(code)))
+		b = append(b, code...)
+		b = binary.NativeEndian.AppendUint32(b, uint32(len(items)))
+		for _, it := range items {
+			b = append(b, it.Type)
+			b = binary.NativeEndian.AppendUint32(b, uint32(len(it.Value)))
+			b = append(b, it.Value...)
+		}
+	}
+	ptr, n := slicePtr(b)
+	var outBuf C.HiddifyBuf
+	C.hiddify_geosite_write_all(ptr, n, &outBuf)
+	return takeBytes(outBuf)
+}
+
+func GeositeWriteString(s string) []byte {
+	ptr, n := stringPtr(s)
+	var outBuf C.HiddifyBuf
+	C.hiddify_geosite_write_string(ptr, n, &outBuf)
+	return takeBytes(outBuf)
+}
+
+func GeositeReadString(r io.Reader) (string, error) {
+	h := cgo.NewHandle(r)
+	defer h.Delete()
+	var outBuf, outErr C.HiddifyBuf
+	rc := C.hiddify_geosite_read_string_cb(C.uintptr_t(h), C.CReadCallback(C.hiddifyGoRead), &outBuf, &outErr)
+	if rc != 0 {
+		return "", takeError(outErr, "geosite read string failed")
+	}
+	return string(takeBytes(outBuf)), nil
+}

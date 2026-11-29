@@ -5,6 +5,9 @@ members = [
     "crates/hiddify-sniff",
     "crates/hiddify-srs",
     "crates/hiddify-sudoku",
+    "crates/hiddify-vless-enc",
+    "crates/hiddify-kcp",
+    "crates/hiddify-edgescan",
     "crates/hiddify-ffi",
 ]
 

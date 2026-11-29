@@ -4,6 +4,9 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 
+pub mod adguard;
+pub mod geosite;
+
 pub const SRS_MAGIC: [u8; 3] = [0x53, 0x52, 0x53];
 pub const SRSM_MAGIC: [u8; 4] = [0x53, 0x52, 0x53, 0x4D];
 pub const RULESET_VERSION_CURRENT: u8 = 5;

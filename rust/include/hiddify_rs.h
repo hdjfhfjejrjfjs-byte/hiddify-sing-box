@@ -298,6 +298,168 @@ int32_t hiddify_sudoku_record_rekey(uintptr_t handle, const uint8_t *send_ptr, s
 int32_t hiddify_sudoku_record_seal(uintptr_t handle, const uint8_t *ptr, size_t len, int64_t key_update_after_bytes, HiddifyBuf *out_buf, HiddifyBuf *out_err);
 int32_t hiddify_sudoku_record_open(uintptr_t handle, const uint8_t *ptr, size_t len, HiddifyBuf *out_buf, HiddifyBuf *out_err);
 
+// --- VLESS Encryption FFI ---
+int32_t hiddify_vless_parse_padding(const uint8_t *pad_ptr, size_t pad_len, HiddifyBuf *out_lens, HiddifyBuf *out_gaps, HiddifyBuf *out_err);
+void hiddify_vless_create_padding(const uint8_t *lens_ptr, size_t lens_len, const uint8_t *gaps_ptr, size_t gaps_len, size_t *out_total, HiddifyBuf *out_lens, HiddifyBuf *out_gaps_ms);
+void hiddify_vless_increase_nonce(uint8_t *nonce);
+void hiddify_vless_encode_header(uint8_t *hdr, size_t l);
+int32_t hiddify_vless_decode_header(const uint8_t *hdr, size_t *out_len);
+
+uintptr_t hiddify_vless_cipher_new(const uint8_t *ctx_ptr, size_t ctx_len, const uint8_t *key_ptr, size_t key_len, uint8_t use_aes);
+void hiddify_vless_cipher_free(uintptr_t handle);
+void hiddify_vless_cipher_seal(uintptr_t handle, const uint8_t *nonce_ptr, const uint8_t *pt_ptr, size_t pt_len, const uint8_t *aad_ptr, size_t aad_len, HiddifyBuf *out_buf);
+int32_t hiddify_vless_cipher_open(uintptr_t handle, const uint8_t *nonce_ptr, const uint8_t *ct_ptr, size_t ct_len, const uint8_t *aad_ptr, size_t aad_len, HiddifyBuf *out_buf, HiddifyBuf *out_err);
+
+int32_t hiddify_vless_ctr_new(const uint8_t *key_ptr, size_t key_len, const uint8_t *iv_ptr, size_t iv_len, uintptr_t *out_handle, HiddifyBuf *out_err);
+void hiddify_vless_ctr_free(uintptr_t handle);
+void hiddify_vless_ctr_xor(uintptr_t handle, uint8_t *ptr, size_t len);
+void hiddify_vless_ctr_process_headers(uintptr_t handle, uint8_t is_write, size_t *skip, uint8_t *hdr_buf, uint8_t *hdr_len, uint8_t *data_ptr, size_t data_len);
+
+int32_t hiddify_vless_client_new(const uint8_t *keys_ptr, size_t keys_len, uint32_t xor_mode, uint32_t seconds, const uint8_t *pad_ptr, size_t pad_len, uintptr_t *out_handle, HiddifyBuf *out_hash32s, size_t *out_relays_len, HiddifyBuf *out_lens, HiddifyBuf *out_gaps, HiddifyBuf *out_err);
+void hiddify_vless_client_free(uintptr_t handle);
+int32_t hiddify_vless_client_begin(uintptr_t handle, uint8_t use_aes, uint8_t has_ticket, const uint8_t *pfs_ptr, size_t pfs_len, const uint8_t *ticket_ptr, uint8_t *out_is_0rtt, uint8_t *out_iv, HiddifyBuf *out_united_key, HiddifyBuf *out_wire, HiddifyBuf *out_gaps_ms, uintptr_t *out_sub_handle, HiddifyBuf *out_err);
+void hiddify_vless_client_pending_free(uintptr_t handle);
+int32_t hiddify_vless_client_finish_1rtt(uintptr_t pending_handle, const uint8_t *reply_ptr, size_t reply_len, uint8_t *out_iv, HiddifyBuf *out_united_key, HiddifyBuf *out_pfs_key, uint8_t *out_ticket, size_t *out_seconds, size_t *out_peer_pad_len, uintptr_t *out_write_cipher, uint8_t *out_write_nonce, uintptr_t *out_peer_cipher, uint8_t *out_peer_nonce, HiddifyBuf *out_err);
+
+int32_t hiddify_vless_server_new(const uint8_t *skeys_ptr, size_t skeys_len, uint32_t xor_mode, int64_t seconds_from, int64_t seconds_to, const uint8_t *pad_ptr, size_t pad_len, uintptr_t *out_handle, HiddifyBuf *out_pkeys_packed, HiddifyBuf *out_hash32s, size_t *out_relays_len, HiddifyBuf *out_lens, HiddifyBuf *out_gaps, HiddifyBuf *out_err);
+void hiddify_vless_server_free(uintptr_t handle);
+void hiddify_vless_server_prune(uintptr_t handle, int64_t minute);
+int32_t hiddify_vless_server_stage1(uintptr_t handle, const uint8_t *iv_relays_ptr, size_t iv_relays_len, const uint8_t *enc_len_ptr, size_t enc_len_len, uintptr_t *out_stage1_handle, size_t *out_length, HiddifyBuf *out_err);
+void hiddify_vless_server_stage1_free(uintptr_t handle);
+int32_t hiddify_vless_server_finish_0rtt(uintptr_t handle, uintptr_t stage1_handle, const uint8_t *enc_ticket_ptr, size_t enc_ticket_len, uint8_t *out_expired, uint8_t *out_iv, uint8_t *out_use_aes, HiddifyBuf *out_united_key, uint8_t *out_pre_write, uintptr_t *out_write_cipher, uintptr_t *out_peer_cipher, HiddifyBuf *out_noise, HiddifyBuf *out_err);
+int32_t hiddify_vless_server_finish_1rtt_hello(uintptr_t handle, uintptr_t stage1_handle, const uint8_t *enc_pfs_ptr, size_t enc_pfs_len, int64_t now_sec, uint8_t *out_iv, uint8_t *out_ticket, uint8_t *out_use_aes, HiddifyBuf *out_united_key, uintptr_t *out_write_cipher, uint8_t *out_write_nonce, uintptr_t *out_peer_cipher, uint8_t *out_peer_nonce, HiddifyBuf *out_chunks, HiddifyBuf *out_gaps_ms, uintptr_t *out_nfs_aead_handle, HiddifyBuf *out_err);
+void hiddify_vless_nfs_aead_free(uintptr_t handle);
+int32_t hiddify_vless_nfs_aead_open_len(uintptr_t handle, const uint8_t *enc_len_ptr, size_t enc_len_len, size_t *out_pad_len, HiddifyBuf *out_err);
+int32_t hiddify_vless_nfs_aead_verify_pad(uintptr_t handle, const uint8_t *enc_pad_ptr, size_t enc_pad_len, HiddifyBuf *out_err);
+
+// --- mKCP ARQ FFI ---
+typedef struct {
+    uint8_t kind;
+    uint16_t conv;
+    uint8_t cmd;
+    uint8_t option;
+    uint32_t u32_a;
+    uint32_t u32_b;
+    uint32_t u32_c;
+    size_t consumed;
+    HiddifyBuf payload;
+} CKcpParsedSegment;
+
+int32_t hiddify_kcp_parse_segment(const uint8_t *buf_ptr, size_t buf_len, CKcpParsedSegment *out_seg);
+void hiddify_kcp_serialize_data(uint8_t *dst_ptr, size_t dst_len, uint16_t conv, uint8_t option, uint32_t timestamp, uint32_t number, uint32_t sending_next, const uint8_t *payload_ptr, size_t payload_len);
+void hiddify_kcp_serialize_ack(uint8_t *dst_ptr, size_t dst_len, uint16_t conv, uint8_t option, uint32_t receiving_window, uint32_t receiving_next, uint32_t timestamp, const uint32_t *nums_ptr, size_t nums_len);
+void hiddify_kcp_serialize_cmd(uint8_t *dst_ptr, size_t dst_len, uint16_t conv, uint8_t cmd, uint8_t option, uint32_t sending_next, uint32_t receiving_next, uint32_t peer_rto);
+
+uintptr_t hiddify_kcp_send_new(uint32_t sending_in_flight, uint32_t sending_buf_size, uint32_t cwnd_mult);
+void hiddify_kcp_send_free(uintptr_t handle);
+void hiddify_kcp_send_release(uintptr_t handle);
+uint8_t hiddify_kcp_send_push(uintptr_t handle, const uint8_t *ptr, size_t len);
+void hiddify_kcp_send_process_receiving_next(uintptr_t handle, uint32_t next_num);
+void hiddify_kcp_send_process_ack(uintptr_t handle, uint32_t current, uint32_t recv_win, uint32_t recv_next, uint32_t timestamp, const uint32_t *nums_ptr, size_t nums_len, uint32_t rto, uint8_t *out_has_rtt, uint32_t *out_rtt);
+void hiddify_kcp_send_flush(uintptr_t handle, uint32_t current, uint32_t rto, uint16_t conv, uint8_t option, HiddifyBuf *out_segments, uint8_t *out_ping);
+void hiddify_kcp_send_close_write(uintptr_t handle);
+uint8_t hiddify_kcp_send_is_empty(uintptr_t handle);
+uint32_t hiddify_kcp_send_first_unacked(uintptr_t handle);
+
+uintptr_t hiddify_kcp_recv_new(uint32_t window_size, uint32_t mss_plus_overhead);
+void hiddify_kcp_recv_free(uintptr_t handle);
+void hiddify_kcp_recv_process_sending_next(uintptr_t handle, uint32_t num);
+void hiddify_kcp_recv_process_segment(uintptr_t handle, uint32_t number, uint32_t timestamp, uint32_t sending_next, const uint8_t *payload_ptr, size_t payload_len);
+void hiddify_kcp_recv_drain(uintptr_t handle, HiddifyBuf *out_chunks);
+uint8_t hiddify_kcp_recv_is_data_available(uintptr_t handle);
+uint32_t hiddify_kcp_recv_next_number(uintptr_t handle);
+uint8_t hiddify_kcp_recv_update_necessary(uintptr_t handle);
+void hiddify_kcp_recv_flush_acks(uintptr_t handle, uint32_t current, uint32_t rto, uint16_t conv, uint8_t option, HiddifyBuf *out_segments);
+
+// --- Rating & Edgescan FFI ---
+int32_t hiddify_rating_clamp(int32_t v);
+int32_t hiddify_rating_add(int32_t s, int32_t delta);
+double hiddify_rating_weight(int32_t s);
+void hiddify_rating_sort_indices(const int32_t *scores_ptr, size_t count, uint32_t *out_indices);
+void hiddify_rating_order_indices(const int32_t *scores_ptr, size_t count, uint32_t *out_indices);
+
+uint64_t hiddify_edgescan_permute(uint64_t k, uint64_t size, uint64_t seed);
+uint64_t hiddify_edgescan_rand_u64(void);
+double hiddify_edgescan_rand_f64(void);
+size_t hiddify_edgescan_pick(const int32_t *scores_ptr, size_t count);
+void hiddify_edgescan_random_addr_in(uint8_t is_v6, const uint8_t *addr_ptr, uint8_t bits, uint8_t *out_addr);
+
+uintptr_t hiddify_edgescan_space_new(const uint8_t *packed_ptr, size_t packed_len, const uint16_t *ports_ptr, size_t ports_len, int32_t block_bits4, int32_t block_bits6, HiddifyBuf *out_meta);
+void hiddify_edgescan_space_free(uintptr_t handle);
+uint8_t hiddify_edgescan_space_at(uintptr_t handle, size_t set_idx, uint64_t index, uint64_t seed, uint8_t *out_is_v6, uint8_t *out_addr, uint16_t *out_port);
+
+int32_t hiddify_edgescan_marshal_compact(const uint8_t *packed_ptr, size_t packed_len, HiddifyBuf *out_json, HiddifyBuf *out_err);
+int32_t hiddify_edgescan_unmarshal_compact(const uint8_t *json_ptr, size_t json_len, HiddifyBuf *out_packed);
+
+// --- AdGuard & Geosite FFI ---
+int32_t hiddify_adguard_to_options(const uint8_t *ptr, size_t len, HiddifyBuf *out_packed, size_t *out_valid, size_t *out_ignored, HiddifyBuf *out_err);
+void hiddify_adguard_from_options(const uint8_t *packed_ptr, size_t packed_len, HiddifyBuf *out_buf);
+
+int32_t hiddify_geosite_read_metadata_cb(uintptr_t ctx, CReadCallback cb, uint64_t *out_meta_offset, HiddifyBuf *out_packed_entries, HiddifyBuf *out_err);
+int32_t hiddify_geosite_read_items_cb(uintptr_t ctx, CReadCallback cb, size_t item_count, HiddifyBuf *out_packed_items, HiddifyBuf *out_err);
+void hiddify_geosite_write_all(const uint8_t *packed_ptr, size_t packed_len, HiddifyBuf *out_buf);
+void hiddify_geosite_write_string(const uint8_t *ptr, size_t len, HiddifyBuf *out_buf);
+int32_t hiddify_geosite_read_string_cb(uintptr_t ctx, CReadCallback cb, HiddifyBuf *out_buf, HiddifyBuf *out_err);
+
+// --- JA3 & Simple-Obfs FFI ---
+int32_t hiddify_ja3_compute(const uint8_t *ptr, size_t len, HiddifyBuf *out_packed, HiddifyBuf *out_err);
+void hiddify_ja3_md5_hex(const uint8_t *ptr, size_t len, HiddifyBuf *out_hex);
+
+void hiddify_obfs_tls_client_hello(const uint8_t *data_ptr, size_t data_len, const uint8_t *srv_ptr, size_t srv_len, uint32_t now_unix, HiddifyBuf *out_buf);
+void hiddify_obfs_tls_server_hello(const uint8_t *data_ptr, size_t data_len, uint32_t now_unix, HiddifyBuf *out_buf);
+void hiddify_obfs_tls_app_data(const uint8_t *data_ptr, size_t data_len, HiddifyBuf *out_buf);
+int32_t hiddify_obfs_tls_parse_hello(const uint8_t *hello_ptr, size_t hello_len, HiddifyBuf *out_payload, HiddifyBuf *out_sni);
+
+void hiddify_obfs_http_url_host(const uint8_t *host_ptr, size_t host_len, HiddifyBuf *out_buf);
+int32_t hiddify_obfs_http_request(const uint8_t *host_ptr, size_t host_len, const uint8_t *port_ptr, size_t port_len, const uint8_t *body_ptr, size_t body_len, HiddifyBuf *out_buf, HiddifyBuf *out_err);
+void hiddify_obfs_http_response(const uint8_t *date_ptr, size_t date_len, HiddifyBuf *out_buf);
+uint8_t hiddify_obfs_host_allowed(const uint8_t *host_ptr, size_t host_len, const uint8_t *allowed_packed_ptr, size_t allowed_packed_len);
+int32_t hiddify_obfs_http_validate_request(const uint8_t *hdr_ptr, size_t hdr_len, const uint8_t *allowed_packed_ptr, size_t allowed_packed_len, size_t *out_content_len);
+
+// --- Call Tunnel & Sudoku KIP FFI ---
+typedef struct {
+    uint8_t has_frame;
+    uint8_t keepalive;
+    uint8_t self_echo;
+    uint8_t peer_restart;
+    uint32_t peer_epoch;
+    HiddifyBuf payload;
+} CTunnelDecodeResult;
+
+void hiddify_tunnel_derive_secret(const uint8_t *link_ptr, size_t link_len, uint8_t *out_has_secret, HiddifyBuf *out_buf);
+int32_t hiddify_tunnel_obf_new(const uint8_t *secret_ptr, size_t secret_len, uintptr_t *out_handle, uint32_t *out_epoch, HiddifyBuf *out_err);
+void hiddify_tunnel_obf_free(uintptr_t handle);
+void hiddify_tunnel_obf_encode_keepalive(uintptr_t handle, ptrdiff_t pad_len, HiddifyBuf *out_buf);
+int32_t hiddify_tunnel_obf_encode_data(uintptr_t handle, const uint8_t *ptr, size_t len, HiddifyBuf *out_buf);
+int32_t hiddify_tunnel_obf_encrypt_payload(uintptr_t handle, const uint8_t *ptr, size_t len, HiddifyBuf *out_buf);
+int32_t hiddify_tunnel_obf_decrypt_payload(uintptr_t handle, const uint8_t *ptr, size_t len, HiddifyBuf *out_buf);
+void hiddify_tunnel_obf_decode(uintptr_t handle, const uint8_t *ptr, size_t len, CTunnelDecodeResult *out_res);
+
+void hiddify_tunnel_encode_frame(uint32_t conn_id, uint8_t msg_type, const uint8_t *ptr, size_t len, HiddifyBuf *out_buf);
+void hiddify_tunnel_encode_vp8_config(int32_t fps, int32_t batch, int32_t track_count, HiddifyBuf *out_buf);
+int32_t hiddify_tunnel_decode_vp8_config(const uint8_t *ptr, size_t len, uint16_t *out_fps, uint16_t *out_batch, uint16_t *out_tracks);
+uint8_t hiddify_tunnel_looks_like_relay_frame(const uint8_t *ptr, size_t len);
+void hiddify_tunnel_decode_frame_spans(const uint8_t *ptr, size_t len, HiddifyBuf *out_spans);
+
+int32_t hiddify_kip_encode_msg(uint8_t typ, const uint8_t *ptr, size_t len, HiddifyBuf *out_buf, HiddifyBuf *out_err);
+int32_t hiddify_kip_decode_header(const uint8_t *hdr_ptr, uint8_t *out_typ, size_t *out_len, HiddifyBuf *out_err);
+void hiddify_kip_user_hash(const uint8_t *psk_ptr, size_t psk_len, uint8_t *out_hash);
+void hiddify_kip_user_hash_hex(const uint8_t *psk_ptr, size_t psk_len, HiddifyBuf *out_hex);
+void hiddify_kip_client_hello_encode(int64_t ts_unix, const uint8_t *user_hash_ptr, const uint8_t *nonce_ptr, const uint8_t *pub_ptr, uint32_t features, uint32_t table_hint, uint8_t has_table_hint, HiddifyBuf *out_buf);
+int32_t hiddify_kip_client_hello_decode(const uint8_t *ptr, size_t len, int64_t *out_ts_unix, uint8_t *out_user_hash, uint8_t *out_nonce, uint8_t *out_pub, uint32_t *out_features, uint32_t *out_table_hint, uint8_t *out_has_hint, HiddifyBuf *out_err);
+void hiddify_kip_server_hello_encode(const uint8_t *nonce_ptr, const uint8_t *pub_ptr, uint32_t selected_feats, HiddifyBuf *out_buf);
+int32_t hiddify_kip_server_hello_decode(const uint8_t *ptr, size_t len, uint8_t *out_nonce, uint8_t *out_pub, uint32_t *out_selected_feats, HiddifyBuf *out_err);
+
+void hiddify_kip_derive_psk_bases(const uint8_t *psk_ptr, size_t psk_len, uint8_t *out_c2s, uint8_t *out_s2c);
+int32_t hiddify_kip_derive_session_bases(const uint8_t *psk_ptr, size_t psk_len, const uint8_t *shared_ptr, size_t shared_len, const uint8_t *nonce_ptr, uint8_t *out_c2s, uint8_t *out_s2c, HiddifyBuf *out_err);
+int32_t hiddify_kip_x25519_shared(const uint8_t *priv_ptr, size_t priv_len, const uint8_t *pub_ptr, size_t pub_len, uint8_t *out_shared, HiddifyBuf *out_err);
+int32_t hiddify_kip_encode_address(const uint8_t *addr_ptr, size_t addr_len, HiddifyBuf *out_buf, HiddifyBuf *out_err);
+int32_t hiddify_kip_decode_address(const uint8_t *wire_ptr, size_t wire_len, HiddifyBuf *out_str, HiddifyBuf *out_err);
+
+uintptr_t hiddify_kip_replay_new(void);
+void hiddify_kip_replay_free(uintptr_t handle);
+uint8_t hiddify_kip_replay_allow(uintptr_t handle, const uint8_t *user_ptr, size_t user_len, const uint8_t *nonce_ptr, int64_t now_sec, int32_t now_nsec, int64_t ttl_ns);
+
 #ifdef __cplusplus
 }
 #endif

@@ -12,4 +12,7 @@ hiddify-tlsspoof = { path = "../hiddify-tlsspoof" }
 hiddify-sniff = { path = "../hiddify-sniff" }
 hiddify-srs = { path = "../hiddify-srs" }
 hiddify-sudoku = { path = "../hiddify-sudoku" }
+hiddify-vless-enc = { path = "../hiddify-vless-enc" }
+hiddify-kcp = { path = "../hiddify-kcp" }
+hiddify-edgescan = { path = "../hiddify-edgescan" }
 libc = "0.2"
