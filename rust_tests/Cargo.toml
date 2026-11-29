@@ -1,0 +1,11 @@
+[package]
+name = "hiddify-rust-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+hiddify-openvpn = { path = "../rust/crates/hiddify-openvpn" }
+hiddify-wg = { path = "../rust/crates/hiddify-wg" }
+hiddify-tun = { path = "../rust/crates/hiddify-tun" }
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }

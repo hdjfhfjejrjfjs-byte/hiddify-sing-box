@@ -957,6 +957,35 @@ void hiddify_wg_kdf3(const uint8_t *key_ptr, size_t key_len, const uint8_t *in_p
 void hiddify_wg_x25519_pubkey(const uint8_t *sk32, uint8_t *out_pk32);
 int32_t hiddify_wg_x25519_shared_secret(const uint8_t *sk32, const uint8_t *pk32, uint8_t *out_ss32);
 
+uintptr_t hiddify_wg_replay_new(void);
+void hiddify_wg_replay_free(uintptr_t handle);
+void hiddify_wg_replay_reset(uintptr_t handle);
+uint8_t hiddify_wg_replay_validate(uintptr_t handle, uint64_t counter, uint64_t limit);
+
+void hiddify_wg_tai64n_stamp(int64_t unix_secs, uint32_t nanos, uint8_t *out12);
+uint8_t hiddify_wg_tai64n_after(const uint8_t *t1, const uint8_t *t2);
+
+void hiddify_wg_noise_initial_keys(uint8_t *out_ck32, uint8_t *out_hash32);
+void hiddify_wg_noise_mix_hash(const uint8_t *h32, const uint8_t *data_ptr, size_t data_len, uint8_t *out32);
+int32_t hiddify_wg_noise_create_initiation(const uint8_t *local_pub32, const uint8_t *remote_pub32, const uint8_t *precomputed_ss32, int64_t now_secs, uint32_t now_nanos, uint8_t *out_eph_priv32, uint8_t *out_eph_pub32, uint8_t *out_enc_static48, uint8_t *out_enc_ts28, uint8_t *out_ck32, uint8_t *out_hash32, HiddifyBuf *out_err);
+int32_t hiddify_wg_noise_consume_init_stage1(const uint8_t *local_priv32, const uint8_t *local_pub32, const uint8_t *eph_pub32, const uint8_t *enc_static48, uint8_t *out_peer_pk32, uint8_t *out_ck32, uint8_t *out_hash32);
+int32_t hiddify_wg_noise_consume_init_stage2(const uint8_t *ck32, const uint8_t *hash32, const uint8_t *precomputed_ss32, const uint8_t *enc_ts28, uint8_t *out_ts12, uint8_t *out_ck32, uint8_t *out_hash32);
+int32_t hiddify_wg_noise_create_response(const uint8_t *ck32, const uint8_t *hash32, const uint8_t *remote_eph32, const uint8_t *remote_static32, const uint8_t *psk32, uint8_t *out_eph_priv32, uint8_t *out_eph_pub32, uint8_t *out_enc_empty16, uint8_t *out_ck32, uint8_t *out_hash32, HiddifyBuf *out_err);
+int32_t hiddify_wg_noise_consume_response(const uint8_t *ck32, const uint8_t *hash32, const uint8_t *local_eph_priv32, const uint8_t *local_static_priv32, const uint8_t *psk32, const uint8_t *remote_eph32, const uint8_t *enc_empty16, uint8_t *out_ck32, uint8_t *out_hash32);
+void hiddify_wg_noise_derive_keys(const uint8_t *ck32, uint8_t is_initiator, uint8_t *out_send32, uint8_t *out_recv32);
+
+uintptr_t hiddify_wg_aead_new(const uint8_t *key32);
+void hiddify_wg_aead_free(uintptr_t handle);
+ptrdiff_t hiddify_wg_aead_seal(uintptr_t handle, const uint8_t *nonce12, const uint8_t *aad_ptr, size_t aad_len, uint8_t *buf_ptr, size_t buf_cap, size_t plain_len);
+ptrdiff_t hiddify_wg_aead_open(uintptr_t handle, const uint8_t *nonce12, const uint8_t *aad_ptr, size_t aad_len, uint8_t *buf_ptr, size_t ct_len);
+
+int32_t hiddify_wg_awg_parse_magic(const uint8_t *spec_ptr, size_t spec_len, uint32_t *out_min, uint32_t *out_max, HiddifyBuf *out_err);
+int32_t hiddify_wg_awg_tag_parse(const uint8_t *spec_ptr, size_t spec_len, uintptr_t *out_handle, size_t *out_packet_size, HiddifyBuf *out_err);
+void hiddify_wg_awg_tag_free(uintptr_t handle);
+void hiddify_wg_awg_tag_generate(uintptr_t handle, uint64_t counter, int64_t now_unix, uint32_t *out_wait_ms, HiddifyBuf *out_buf);
+void hiddify_wg_awg_random_junk(size_t count, size_t min_size, size_t max_size, HiddifyBuf *out_packed);
+void hiddify_wg_awg_random_bytes(size_t size, HiddifyBuf *out_buf);
+
 // --- VMess Crypto, Chunk Codecs, KDF & XUDP FFI ---
 void hiddify_vmess_kdf(const uint8_t *key_ptr, size_t key_len, const uint8_t *salt_ptr, size_t salt_len, const uint8_t *path_packed_ptr, size_t path_packed_len, uint8_t *out32);
 void hiddify_vmess_key(const uint8_t *user16, uint8_t *out16);
@@ -1077,6 +1106,235 @@ int32_t hiddify_ovpn_stream_decode(uintptr_t handle, const uint8_t *payload_ptr,
 
 int32_t hiddify_ovpn_pkcs7_pad(const uint8_t *in_ptr, size_t in_len, size_t block_size, HiddifyBuf *out_buf);
 int32_t hiddify_ovpn_pkcs7_unpad(const uint8_t *in_ptr, size_t in_len, size_t block_size, HiddifyBuf *out_buf, HiddifyBuf *out_err);
+
+uintptr_t hiddify_ovpn_framing_new(uint8_t algorithm, uint8_t swap, uint8_t adaptive, uint8_t compress_outbound, int32_t fragment_size, uint32_t initial_seq, int64_t timeout_ns, size_t max_bytes, size_t max_packet_bytes);
+void hiddify_ovpn_framing_free(uintptr_t handle);
+void hiddify_ovpn_framing_set_limits(uintptr_t handle, int64_t timeout_ns, size_t max_bytes, size_t max_packet_bytes);
+int32_t hiddify_ovpn_framing_encode(uintptr_t handle, const uint8_t *payload_ptr, size_t payload_len, int32_t fragment_size, int64_t now_ns, HiddifyBuf *out_packed, HiddifyBuf *out_err);
+int32_t hiddify_ovpn_framing_decode(uintptr_t handle, const uint8_t *payload_ptr, size_t payload_len, int64_t now_ns, uint8_t *out_complete, HiddifyBuf *out_buf, HiddifyBuf *out_err);
+int32_t hiddify_ovpn_lz4_decompress_block(const uint8_t *in_ptr, size_t in_len, HiddifyBuf *out_buf, HiddifyBuf *out_err);
+uint8_t hiddify_ovpn_mss_clamp_in_place(uint8_t *pkt_ptr, size_t pkt_len, uint16_t max_segment_size);
+
+uintptr_t hiddify_ovpn_rel_out_new(void);
+void hiddify_ovpn_rel_out_free(uintptr_t handle);
+uint8_t hiddify_ovpn_rel_out_has_capacity(uintptr_t handle);
+uint8_t hiddify_ovpn_rel_out_insert(uintptr_t handle, uint32_t packet_id);
+void hiddify_ovpn_rel_out_on_incoming(uintptr_t handle, uint8_t opcode, uint32_t packet_id, const uint32_t *ack_ids_ptr, size_t ack_ids_len, HiddifyBuf *out_removed);
+size_t hiddify_ovpn_rel_out_pending_ack_count(uintptr_t handle);
+void hiddify_ovpn_rel_out_take_acks(uintptr_t handle, size_t max_count, HiddifyBuf *out_acks);
+void hiddify_ovpn_rel_out_return_acks(uintptr_t handle, const uint32_t *ack_ids_ptr, size_t ack_ids_len);
+uint8_t hiddify_ovpn_rel_out_has_in_flight(uintptr_t handle);
+void hiddify_ovpn_rel_out_packets_ready(uintptr_t handle, int64_t now_ns, HiddifyBuf *out_ids);
+
+uintptr_t hiddify_ovpn_rel_in_new(void);
+void hiddify_ovpn_rel_in_free(uintptr_t handle);
+uint8_t hiddify_ovpn_rel_in_try_insert(uintptr_t handle, uint32_t packet_id);
+void hiddify_ovpn_rel_in_next_ordered(uintptr_t handle, HiddifyBuf *out_ids);
+
+// --- sing-tun L3/L4 Flow, Fragment, NAT, Rewrite & ICMP Error FFI ---
+typedef struct {
+    uint8_t ip_version;
+    uint8_t protocol;
+    size_t transport_offset;
+    size_t transport_len;
+    uint8_t src_addr[16];
+    uint8_t dst_addr[16];
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint8_t tcp_flags;
+    uint8_t icmp_type;
+    uint8_t fragment;
+    uint8_t has_flow;
+} CTunForwardPacket;
+
+typedef struct {
+    uint8_t ip_version;
+    uint8_t protocol;
+    size_t payload_offset;
+    uint8_t src_addr[16];
+    uint8_t dst_addr[16];
+    uint16_t src_port;
+    uint16_t dst_port;
+} CTunEmbeddedPacket;
+
+typedef struct {
+    uint8_t protocol;
+    uint32_t id;
+    size_t offset;
+    uint8_t more;
+    size_t payload_offset;
+    size_t payload_len;
+} CTunFragmentInfo;
+
+typedef struct {
+    uint8_t is_v6;
+    uint8_t src[16];
+    uint8_t dst[16];
+    uint8_t protocol;
+    uint32_t id;
+} CTunFragmentKey;
+
+typedef struct {
+    uint8_t protocol;
+    uint8_t is_v6;
+    uint8_t src_addr[16];
+    uint16_t src_port;
+    uint8_t dst_addr[16];
+    uint16_t dst_port;
+} CTunFlowKey;
+
+typedef struct {
+    uint8_t has_src_addr;
+    uint8_t src_addr[16];
+    size_t src_addr_len;
+    uint16_t src_port;
+    uint8_t rewrite_src_port;
+    uint8_t has_dst_addr;
+    uint8_t dst_addr[16];
+    size_t dst_addr_len;
+    uint16_t dst_port;
+    uint8_t rewrite_dst_port;
+} CTunRewriteRule;
+
+typedef struct {
+    uint16_t start;
+    uint16_t count;
+} CTunSelectorRange;
+
+typedef uint8_t (*CClaimSelectorCb)(uintptr_t ctx, uint16_t candidate);
+
+uint8_t hiddify_tun_parse_forward(const uint8_t *pkt_ptr, size_t pkt_len, CTunForwardPacket *out);
+void hiddify_tun_parse_transport(const uint8_t *pkt_ptr, size_t pkt_len, size_t offset, size_t len, CTunForwardPacket *io);
+void hiddify_tun_skip_ipv6_ext(uint8_t protocol, const uint8_t *payload_ptr, size_t payload_len, uint8_t *out_proto, size_t *out_skip, uint8_t *out_fragment, uint8_t *out_present);
+uint8_t hiddify_tun_parse_embedded(const uint8_t *inner_ptr, size_t inner_len, CTunEmbeddedPacket *out);
+uint8_t hiddify_tun_parse_fragment(const uint8_t *pkt_ptr, size_t pkt_len, CTunFragmentInfo *out);
+uint8_t hiddify_tun_ip_transport_proto(const uint8_t *pkt_ptr, size_t pkt_len, uint8_t *out_proto);
+
+uintptr_t hiddify_tun_frag_table_new(void);
+void hiddify_tun_frag_table_free(uintptr_t handle);
+uint8_t hiddify_tun_frag_table_insert(uintptr_t handle, CTunFragmentKey key, uint64_t entry_id, size_t received, int64_t now_ns, HiddifyBuf *out_evicted);
+uint8_t hiddify_tun_frag_table_remove(uintptr_t handle, CTunFragmentKey key, uint64_t *out_removed_id);
+uint8_t hiddify_tun_frag_table_lookup(uintptr_t handle, CTunFragmentKey key, size_t offset, size_t payload_len, uint8_t more, int64_t now_ns, uint64_t *out_entry_id, uint8_t *out_removed);
+
+uintptr_t hiddify_tun_flow_table_new(void);
+void hiddify_tun_flow_table_free(uintptr_t handle);
+uint8_t hiddify_tun_flow_table_lookup(uintptr_t handle, CTunFlowKey key, uint64_t *out_flow_id);
+uint8_t hiddify_tun_flow_table_insert_if_absent(uintptr_t handle, CTunFlowKey key, uint64_t flow_id);
+void hiddify_tun_flow_table_replace(uintptr_t handle, CTunFlowKey key, uint64_t flow_id);
+void hiddify_tun_flow_table_delete(uintptr_t handle, CTunFlowKey key, uint64_t flow_id);
+uint8_t hiddify_tun_within_ranges(const CTunSelectorRange *ranges_ptr, size_t ranges_len, uint16_t selector);
+uint8_t hiddify_tun_allocate_selector(const CTunSelectorRange *ranges_ptr, size_t ranges_len, uint32_t *counter, uintptr_t cb_ctx, CClaimSelectorCb claim_cb, uint16_t *out_selector);
+
+uint64_t hiddify_tun_rewrite_addresses(uint8_t *pkt_ptr, size_t pkt_len, uint8_t ip_version, CTunRewriteRule rule);
+void hiddify_tun_rewrite(uint8_t *pkt_ptr, size_t pkt_len, uint8_t ip_version, uint8_t protocol, size_t transport_offset, size_t transport_len, CTunRewriteRule rule);
+void hiddify_tun_rewrite_raw(uint8_t *pkt_ptr, size_t pkt_len, uint8_t ip_version, uint8_t protocol, size_t transport_offset, size_t transport_len, CTunRewriteRule rule);
+void hiddify_tun_clamp_mss(uint8_t *pkt_ptr, size_t pkt_len, uint8_t protocol, size_t transport_offset, size_t transport_len, uint32_t effective_mtu);
+void hiddify_tun_recompute_checksums(uint8_t *pkt_ptr, size_t pkt_len, uint8_t ip_version, uint8_t protocol, size_t transport_offset, size_t transport_len);
+void hiddify_tun_rewrite_embedded(uint8_t *inner_ptr, size_t inner_len, uint8_t ip_version, uint8_t protocol, size_t payload_offset, const uint8_t *addr_ptr, size_t addr_len, uint16_t selector, uint8_t remap_selector, uint8_t destination_side);
+uint8_t hiddify_tun_build_icmp_error(const uint8_t *pkt_ptr, size_t pkt_len, uint8_t error_type, uint8_t has_source, uint8_t source_is_v6, const uint8_t *source_addr16, uint32_t mtu, size_t headroom, HiddifyBuf *out_buf);
+void hiddify_tun_build_icmp_error_direct(const uint8_t *pkt_ptr, size_t pkt_len, uint8_t is_v6, uint8_t error_type, const uint8_t *source_addr16, uint32_t mtu, size_t headroom, HiddifyBuf *out_buf);
+
+// --- sing-tun stack_go TCP Kernel (Wheel, Arena, RangeSet, MinMax, CUBIC, BBR, PRR) FFI ---
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+} CTunSackBlock;
+
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+    uint8_t fin;
+} CTunOooRange;
+
+typedef struct {
+    uint32_t time;
+    uint32_t value;
+} CTunMinMaxSample;
+
+typedef struct {
+    CTunMinMaxSample samples[3];
+} CTunMinMax;
+
+typedef struct {
+    int64_t now_ns;
+    int64_t delivered_time_ns;
+    int64_t pacing_stamp_ns;
+    uint64_t pacing_rate;
+    uint32_t effective_mss;
+    int64_t smoothed_rtt_us;
+    uint32_t cwnd;
+    uint32_t cwnd_clamp;
+    uint32_t ssthresh;
+    uint32_t delivered;
+    uint32_t lost;
+    uint32_t in_flight;
+    uint32_t app_limited;
+    uint8_t ca_state;
+} CTunBbrConnCtx;
+
+typedef struct {
+    uint32_t prior_delivered;
+    int64_t delivered;
+    int64_t interval_us;
+    int64_t rtt_us;
+    uint32_t losses;
+    uint32_t acked_sacked;
+    uint32_t prior_in_flight;
+    uint8_t app_limited;
+    uint8_t ack_delayed;
+} CTunBbrRateSample;
+
+uintptr_t hiddify_tun_wheel_new(int64_t initial_tick);
+void hiddify_tun_wheel_free(uintptr_t handle);
+void hiddify_tun_wheel_schedule(uintptr_t handle, uint64_t id, int64_t deadline);
+void hiddify_tun_wheel_cancel(uintptr_t handle, uint64_t id);
+int64_t hiddify_tun_wheel_advance(uintptr_t handle, int64_t now_ns, HiddifyBuf *out_ids);
+uint8_t hiddify_tun_wheel_next_deadline(uintptr_t handle, int64_t *out_deadline);
+
+uint8_t *hiddify_tun_region_map(size_t size, size_t *out_len);
+void hiddify_tun_region_unmap(uint8_t *ptr, size_t len);
+uintptr_t hiddify_tun_arena_new(size_t low_water);
+void hiddify_tun_arena_free(uintptr_t handle);
+uint8_t *hiddify_tun_arena_acquire(uintptr_t handle);
+void hiddify_tun_arena_release(uintptr_t handle, uint8_t *slab, uint8_t discard);
+void hiddify_tun_arena_purge(uintptr_t handle);
+void hiddify_tun_arena_close(uintptr_t handle);
+
+uintptr_t hiddify_tun_rangeset_new(void);
+void hiddify_tun_rangeset_free(uintptr_t handle);
+uint8_t hiddify_tun_rangeset_insert(uintptr_t handle, uint64_t start, uint64_t end, uint8_t fin);
+uint8_t hiddify_tun_rangeset_first(uintptr_t handle, CTunOooRange *out);
+void hiddify_tun_rangeset_remove_below(uintptr_t handle, uint64_t offset);
+uint8_t hiddify_tun_rangeset_overlap(uintptr_t handle, uint64_t start, uint64_t end, uint64_t *out_start, uint64_t *out_end);
+uint64_t hiddify_tun_rangeset_bytes(uintptr_t handle);
+size_t hiddify_tun_rangeset_count(uintptr_t handle);
+size_t hiddify_tun_rangeset_blocks(uintptr_t handle, CTunSackBlock *out_blocks, size_t base);
+
+uint32_t hiddify_tun_minmax_reset(CTunMinMax *mm, uint32_t time, uint32_t value);
+uint32_t hiddify_tun_minmax_running_max(CTunMinMax *mm, uint32_t window, uint32_t time, uint32_t value);
+uint32_t hiddify_tun_minmax_running_min(CTunMinMax *mm, uint32_t window, uint32_t time, uint32_t value);
+
+uint32_t hiddify_tun_cubic_root(uint64_t a);
+uintptr_t hiddify_tun_cubic_new(int64_t now_ns, uint64_t sent_tail);
+void hiddify_tun_cubic_free(uintptr_t handle);
+void hiddify_tun_cubic_tx_start(uintptr_t handle, int64_t now_ns, int64_t idle_nanos);
+uint32_t hiddify_tun_cubic_update(uintptr_t handle, int64_t now_ns, uint32_t window, uint32_t acked);
+uint32_t hiddify_tun_cubic_ssthresh(uintptr_t handle, uint32_t window);
+void hiddify_tun_cubic_set_state(uintptr_t handle, uint8_t new_state, int64_t now_ns, uint64_t sent_tail);
+uint8_t hiddify_tun_cubic_acked(uintptr_t handle, int64_t now_ns, int64_t rtt_micros, uint64_t send_unacked, uint64_t sent_tail, uint32_t cwnd, uint8_t in_slow_start, uint8_t pacing_enabled, uint32_t ack_delay_us, uint32_t *out_ssthresh);
+
+uintptr_t hiddify_tun_bbr_new(CTunBbrConnCtx *ctx, uint32_t initial_min_rtt_us);
+void hiddify_tun_bbr_free(uintptr_t handle);
+void hiddify_tun_bbr_main(uintptr_t handle, CTunBbrConnCtx *ctx, const CTunBbrRateSample *sample);
+void hiddify_tun_bbr_tx_start(uintptr_t handle, CTunBbrConnCtx *ctx);
+uint32_t hiddify_tun_bbr_undo_window(uintptr_t handle, const CTunBbrConnCtx *ctx);
+uint32_t hiddify_tun_bbr_ssthresh(uintptr_t handle, const CTunBbrConnCtx *ctx);
+void hiddify_tun_bbr_set_state(uintptr_t handle, const CTunBbrConnCtx *ctx, uint8_t new_state);
+uint32_t hiddify_tun_bbr_min_tso_segs(uint64_t pacing_rate);
+
+uint32_t hiddify_tun_prr_reduce(uint32_t in_flight, uint32_t ssthresh, uint32_t prior_cwnd, uint32_t reduction_delivered, uint32_t reduction_out, uint32_t newly_acked_sacked, uint32_t newly_lost, uint8_t unacked_advanced, uint32_t cwnd_clamp);
+uint64_t hiddify_tun_pacing_rate(uint32_t mss, uint32_t cwnd, uint32_t ssthresh, uint32_t packets_out, int64_t smoothed_rtt_us);
+uint8_t hiddify_tun_parse_ts_opt(const uint8_t *opt_ptr, size_t opt_len, uint32_t *out_val, uint32_t *out_ecr);
 
 #ifdef __cplusplus
 }

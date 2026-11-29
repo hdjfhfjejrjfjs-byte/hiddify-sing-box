@@ -1,7 +1,12 @@
 pub mod allowedips;
+pub mod awg_tags;
 pub mod cookie;
+pub mod noise;
 pub mod noise_kdf;
 pub mod obf;
+pub mod replay;
+pub mod tai64n;
+pub mod transport;
 
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::Aes128;

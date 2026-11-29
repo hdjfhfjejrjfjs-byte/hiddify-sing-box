@@ -31,3 +31,4 @@ AGENTS.md
 !/.claude/skills/
 /archive/
 /rust/target/
+/rust_tests/target/

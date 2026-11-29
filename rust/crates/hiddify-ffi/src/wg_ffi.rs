@@ -2,12 +2,20 @@ use std::ptr;
 
 use hiddify_wg::{
     allowedips::AllowedIpsCore,
+    awg_tags::{generate_random_bytes, generate_random_junk, parse_magic_header, parse_tag_spec, TagPacketSpec},
     build_fake_packets,
     cookie::{CookieCheckerCore, CookieGeneratorCore},
     expand_packet,
+    noise::{
+        consume_initiation_stage1, consume_initiation_stage2, consume_response, create_initiation,
+        create_response, derive_session_keys, initial_chain_key, initial_hash, mix_hash,
+    },
     noise_kdf::{hmac1, hmac2, kdf1, kdf2, kdf3, x25519_public_key, x25519_shared_secret},
     obf::ObfChain,
     quic_client_initial_keys, quic_header_mask, quic_initial_packets, rand_between,
+    replay::ReplayFilter,
+    tai64n,
+    transport::WgAead,
     validate_fake_templates, wg_derive_public_key, WgProbeState,
 };
 
@@ -714,4 +722,408 @@ pub unsafe extern "C" fn hiddify_wg_x25519_shared_secret(
             -1
         }
     }
+}
+
+// --- WireGuard / AmneziaWG Replay, TAI64N, Noise Handshake, AEAD & AWG Tags FFI ---
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_replay_new() -> usize {
+    Box::into_raw(Box::new(ReplayFilter::new())) as usize
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_replay_free(handle: usize) {
+    if handle != 0 {
+        drop(Box::from_raw(handle as *mut ReplayFilter));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_replay_reset(handle: usize) {
+    if handle != 0 {
+        (*(handle as *mut ReplayFilter)).reset();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_replay_validate(
+    handle: usize,
+    counter: u64,
+    limit: u64,
+) -> u8 {
+    if handle == 0 {
+        return 0;
+    }
+    if (*(handle as *mut ReplayFilter)).validate_counter(counter, limit) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_tai64n_stamp(
+    unix_secs: i64,
+    nanos: u32,
+    out12: *mut u8,
+) {
+    let ts = tai64n::stamp(unix_secs, nanos);
+    ptr::copy_nonoverlapping(ts.as_ptr(), out12, 12);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_tai64n_after(t1: *const u8, t2: *const u8) -> u8 {
+    let mut a = [0u8; 12];
+    let mut b = [0u8; 12];
+    ptr::copy_nonoverlapping(t1, a.as_mut_ptr(), 12);
+    ptr::copy_nonoverlapping(t2, b.as_mut_ptr(), 12);
+    if tai64n::after(&a, &b) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_noise_initial_keys(out_ck32: *mut u8, out_hash32: *mut u8) {
+    let ck = initial_chain_key();
+    let h = initial_hash();
+    ptr::copy_nonoverlapping(ck.as_ptr(), out_ck32, 32);
+    ptr::copy_nonoverlapping(h.as_ptr(), out_hash32, 32);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_noise_mix_hash(
+    h32: *const u8,
+    data_ptr: *const u8,
+    data_len: usize,
+    out32: *mut u8,
+) {
+    let mut h = [0u8; 32];
+    ptr::copy_nonoverlapping(h32, h.as_mut_ptr(), 32);
+    let res = mix_hash(&h, slice_from_raw(data_ptr, data_len));
+    ptr::copy_nonoverlapping(res.as_ptr(), out32, 32);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_noise_create_initiation(
+    local_pub32: *const u8,
+    remote_pub32: *const u8,
+    precomputed_ss32: *const u8,
+    now_secs: i64,
+    now_nanos: u32,
+    out_eph_priv32: *mut u8,
+    out_eph_pub32: *mut u8,
+    out_enc_static48: *mut u8,
+    out_enc_ts28: *mut u8,
+    out_ck32: *mut u8,
+    out_hash32: *mut u8,
+    out_err: *mut HiddifyBuf,
+) -> i32 {
+    let mut lp = [0u8; 32];
+    let mut rp = [0u8; 32];
+    let mut ss = [0u8; 32];
+    ptr::copy_nonoverlapping(local_pub32, lp.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(remote_pub32, rp.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(precomputed_ss32, ss.as_mut_ptr(), 32);
+    match create_initiation(&lp, &rp, &ss, now_secs, now_nanos) {
+        Ok(res) => {
+            ptr::copy_nonoverlapping(res.local_ephemeral.as_ptr(), out_eph_priv32, 32);
+            ptr::copy_nonoverlapping(res.ephemeral_pub.as_ptr(), out_eph_pub32, 32);
+            ptr::copy_nonoverlapping(res.enc_static.as_ptr(), out_enc_static48, 48);
+            ptr::copy_nonoverlapping(res.enc_timestamp.as_ptr(), out_enc_ts28, 28);
+            ptr::copy_nonoverlapping(res.chain_key.as_ptr(), out_ck32, 32);
+            ptr::copy_nonoverlapping(res.hash.as_ptr(), out_hash32, 32);
+            0
+        }
+        Err(e) => write_err(out_err, e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_noise_consume_init_stage1(
+    local_priv32: *const u8,
+    local_pub32: *const u8,
+    eph_pub32: *const u8,
+    enc_static48: *const u8,
+    out_peer_pk32: *mut u8,
+    out_ck32: *mut u8,
+    out_hash32: *mut u8,
+) -> i32 {
+    let mut sk = [0u8; 32];
+    let mut pk = [0u8; 32];
+    let mut ep = [0u8; 32];
+    let mut es = [0u8; 48];
+    ptr::copy_nonoverlapping(local_priv32, sk.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(local_pub32, pk.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(eph_pub32, ep.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(enc_static48, es.as_mut_ptr(), 48);
+    match consume_initiation_stage1(&sk, &pk, &ep, &es) {
+        Ok(res) => {
+            ptr::copy_nonoverlapping(res.peer_pk.as_ptr(), out_peer_pk32, 32);
+            ptr::copy_nonoverlapping(res.chain_key.as_ptr(), out_ck32, 32);
+            ptr::copy_nonoverlapping(res.hash.as_ptr(), out_hash32, 32);
+            0
+        }
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_noise_consume_init_stage2(
+    ck32: *const u8,
+    hash32: *const u8,
+    precomputed_ss32: *const u8,
+    enc_ts28: *const u8,
+    out_ts12: *mut u8,
+    out_ck32: *mut u8,
+    out_hash32: *mut u8,
+) -> i32 {
+    let mut ck = [0u8; 32];
+    let mut h = [0u8; 32];
+    let mut ss = [0u8; 32];
+    let mut ets = [0u8; 28];
+    ptr::copy_nonoverlapping(ck32, ck.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(hash32, h.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(precomputed_ss32, ss.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(enc_ts28, ets.as_mut_ptr(), 28);
+    match consume_initiation_stage2(&ck, &h, &ss, &ets) {
+        Ok(res) => {
+            ptr::copy_nonoverlapping(res.timestamp.as_ptr(), out_ts12, 12);
+            ptr::copy_nonoverlapping(res.chain_key.as_ptr(), out_ck32, 32);
+            ptr::copy_nonoverlapping(res.hash.as_ptr(), out_hash32, 32);
+            0
+        }
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_noise_create_response(
+    ck32: *const u8,
+    hash32: *const u8,
+    remote_eph32: *const u8,
+    remote_static32: *const u8,
+    psk32: *const u8,
+    out_eph_priv32: *mut u8,
+    out_eph_pub32: *mut u8,
+    out_enc_empty16: *mut u8,
+    out_ck32: *mut u8,
+    out_hash32: *mut u8,
+    out_err: *mut HiddifyBuf,
+) -> i32 {
+    let mut ck = [0u8; 32];
+    let mut h = [0u8; 32];
+    let mut re = [0u8; 32];
+    let mut rs = [0u8; 32];
+    let mut psk = [0u8; 32];
+    ptr::copy_nonoverlapping(ck32, ck.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(hash32, h.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(remote_eph32, re.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(remote_static32, rs.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(psk32, psk.as_mut_ptr(), 32);
+    match create_response(&ck, &h, &re, &rs, &psk) {
+        Ok(res) => {
+            ptr::copy_nonoverlapping(res.local_ephemeral.as_ptr(), out_eph_priv32, 32);
+            ptr::copy_nonoverlapping(res.ephemeral_pub.as_ptr(), out_eph_pub32, 32);
+            ptr::copy_nonoverlapping(res.enc_empty.as_ptr(), out_enc_empty16, 16);
+            ptr::copy_nonoverlapping(res.chain_key.as_ptr(), out_ck32, 32);
+            ptr::copy_nonoverlapping(res.hash.as_ptr(), out_hash32, 32);
+            0
+        }
+        Err(e) => write_err(out_err, e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_noise_consume_response(
+    ck32: *const u8,
+    hash32: *const u8,
+    local_eph_priv32: *const u8,
+    local_static_priv32: *const u8,
+    psk32: *const u8,
+    remote_eph32: *const u8,
+    enc_empty16: *const u8,
+    out_ck32: *mut u8,
+    out_hash32: *mut u8,
+) -> i32 {
+    let mut ck = [0u8; 32];
+    let mut h = [0u8; 32];
+    let mut le = [0u8; 32];
+    let mut ls = [0u8; 32];
+    let mut psk = [0u8; 32];
+    let mut re = [0u8; 32];
+    let mut ee = [0u8; 16];
+    ptr::copy_nonoverlapping(ck32, ck.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(hash32, h.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(local_eph_priv32, le.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(local_static_priv32, ls.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(psk32, psk.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(remote_eph32, re.as_mut_ptr(), 32);
+    ptr::copy_nonoverlapping(enc_empty16, ee.as_mut_ptr(), 16);
+    match consume_response(&ck, &h, &le, &ls, &psk, &re, &ee) {
+        Ok(res) => {
+            ptr::copy_nonoverlapping(res.chain_key.as_ptr(), out_ck32, 32);
+            ptr::copy_nonoverlapping(res.hash.as_ptr(), out_hash32, 32);
+            0
+        }
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_noise_derive_keys(
+    ck32: *const u8,
+    is_initiator: u8,
+    out_send32: *mut u8,
+    out_recv32: *mut u8,
+) {
+    let mut ck = [0u8; 32];
+    ptr::copy_nonoverlapping(ck32, ck.as_mut_ptr(), 32);
+    let (s, r) = derive_session_keys(&ck, is_initiator != 0);
+    ptr::copy_nonoverlapping(s.as_ptr(), out_send32, 32);
+    ptr::copy_nonoverlapping(r.as_ptr(), out_recv32, 32);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_aead_new(key32: *const u8) -> usize {
+    let mut k = [0u8; 32];
+    ptr::copy_nonoverlapping(key32, k.as_mut_ptr(), 32);
+    Box::into_raw(Box::new(WgAead::new(&k))) as usize
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_aead_free(handle: usize) {
+    if handle != 0 {
+        drop(Box::from_raw(handle as *mut WgAead));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_aead_seal(
+    handle: usize,
+    nonce12: *const u8,
+    aad_ptr: *const u8,
+    aad_len: usize,
+    buf_ptr: *mut u8,
+    buf_cap: usize,
+    plain_len: usize,
+) -> isize {
+    if handle == 0 || nonce12.is_null() {
+        return -1;
+    }
+    let mut nonce = [0u8; 12];
+    ptr::copy_nonoverlapping(nonce12, nonce.as_mut_ptr(), 12);
+    let aad = slice_from_raw(aad_ptr, aad_len);
+    let buf = if buf_ptr.is_null() || buf_cap == 0 {
+        &mut [][..]
+    } else {
+        std::slice::from_raw_parts_mut(buf_ptr, buf_cap)
+    };
+    match (*(handle as *const WgAead)).seal_in_place(&nonce, aad, buf, plain_len) {
+        Ok(n) => n as isize,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_aead_open(
+    handle: usize,
+    nonce12: *const u8,
+    aad_ptr: *const u8,
+    aad_len: usize,
+    buf_ptr: *mut u8,
+    ct_len: usize,
+) -> isize {
+    if handle == 0 || nonce12.is_null() || buf_ptr.is_null() {
+        return -1;
+    }
+    let mut nonce = [0u8; 12];
+    ptr::copy_nonoverlapping(nonce12, nonce.as_mut_ptr(), 12);
+    let aad = slice_from_raw(aad_ptr, aad_len);
+    let buf = std::slice::from_raw_parts_mut(buf_ptr, ct_len);
+    match (*(handle as *const WgAead)).open_in_place(&nonce, aad, buf, ct_len) {
+        Ok(n) => n as isize,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_awg_parse_magic(
+    spec_ptr: *const u8,
+    spec_len: usize,
+    out_min: *mut u32,
+    out_max: *mut u32,
+    out_err: *mut HiddifyBuf,
+) -> i32 {
+    let s = std::str::from_utf8(slice_from_raw(spec_ptr, spec_len)).unwrap_or("");
+    match parse_magic_header(s) {
+        Ok((min_v, max_v)) => {
+            *out_min = min_v;
+            *out_max = max_v;
+            0
+        }
+        Err(e) => write_err(out_err, e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_awg_tag_parse(
+    spec_ptr: *const u8,
+    spec_len: usize,
+    out_handle: *mut usize,
+    out_packet_size: *mut usize,
+    out_err: *mut HiddifyBuf,
+) -> i32 {
+    let s = std::str::from_utf8(slice_from_raw(spec_ptr, spec_len)).unwrap_or("");
+    match parse_tag_spec(s) {
+        Ok(spec) => {
+            *out_packet_size = spec.packet_size;
+            *out_handle = Box::into_raw(Box::new(spec)) as usize;
+            0
+        }
+        Err(e) => write_err(out_err, e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_awg_tag_free(handle: usize) {
+    if handle != 0 {
+        drop(Box::from_raw(handle as *mut TagPacketSpec));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_awg_tag_generate(
+    handle: usize,
+    counter: u64,
+    now_unix: i64,
+    out_wait_ms: *mut u32,
+    out_buf: *mut HiddifyBuf,
+) {
+    if handle == 0 {
+        *out_wait_ms = 0;
+        *out_buf = HiddifyBuf::empty();
+        return;
+    }
+    let (bytes, wait_ms) = (*(handle as *const TagPacketSpec)).generate(counter, now_unix);
+    *out_wait_ms = wait_ms;
+    *out_buf = HiddifyBuf::from_vec(bytes);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_awg_random_junk(
+    count: usize,
+    min_size: usize,
+    max_size: usize,
+    out_packed: *mut HiddifyBuf,
+) {
+    let pkts = generate_random_junk(count, min_size, max_size);
+    let mut packed = Vec::new();
+    for p in pkts {
+        packed.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        packed.extend_from_slice(&p);
+    }
+    *out_packed = HiddifyBuf::from_vec(packed);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_wg_awg_random_bytes(size: usize, out_buf: *mut HiddifyBuf) {
+    *out_buf = HiddifyBuf::from_vec(generate_random_bytes(size));
 }

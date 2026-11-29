@@ -1,5 +1,8 @@
 use std::ptr;
 
+use hiddify_openvpn::compression::{
+    decompress_lz4_block, CompressionAlgorithm, DataFramingEngine,
+};
 use hiddify_openvpn::control_wrap::{
     parse_named_pem, parse_static_key_material, parse_tls_crypt_v2_early_neg_flags,
     unwrap_tls_crypt_v2_client_key, ControlAuthCore, ControlCryptCore,
@@ -13,7 +16,9 @@ use hiddify_openvpn::key_method::{
     parse_key_method2_payload,
 };
 use hiddify_openvpn::lzo::{compress_lzo_block, decompress_lzo_block};
+use hiddify_openvpn::mss_clamp::apply_in_place as mss_clamp_apply_in_place;
 use hiddify_openvpn::packet::{parse_packet, serialize_packet};
+use hiddify_openvpn::reliable::{IncomingReliableState, OutgoingReliableState};
 use hiddify_openvpn::replay::ReplayWindow;
 use hiddify_openvpn::session_id_hmac::SessionIdHmacSigner;
 
@@ -1090,4 +1095,315 @@ pub unsafe extern "C" fn hiddify_ovpn_pkcs7_unpad(
         }
         Err(e) => write_err(out_err, e),
     }
+}
+
+// --- OpenVPN Data Framing (Compression + Fragmentation), MSS Clamp & Reliable FFI ---
+
+fn pack_u32_slice(ids: &[u32]) -> HiddifyBuf {
+    if ids.is_empty() {
+        return HiddifyBuf::empty();
+    }
+    let mut buf = Vec::with_capacity(ids.len() * 4);
+    for &id in ids {
+        buf.extend_from_slice(&id.to_le_bytes());
+    }
+    HiddifyBuf::from_vec(buf)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_framing_new(
+    algorithm: u8,
+    swap: u8,
+    adaptive: u8,
+    compress_outbound: u8,
+    fragment_size: i32,
+    initial_seq: u32,
+    timeout_ns: i64,
+    max_bytes: usize,
+    max_packet_bytes: usize,
+) -> usize {
+    Box::into_raw(Box::new(DataFramingEngine::new(
+        CompressionAlgorithm::from_u8(algorithm),
+        swap != 0,
+        adaptive != 0,
+        compress_outbound != 0,
+        fragment_size,
+        initial_seq,
+        timeout_ns,
+        max_bytes,
+        max_packet_bytes,
+    ))) as usize
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_framing_free(handle: usize) {
+    if handle != 0 {
+        drop(Box::from_raw(handle as *mut DataFramingEngine));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_framing_set_limits(
+    handle: usize,
+    timeout_ns: i64,
+    max_bytes: usize,
+    max_packet_bytes: usize,
+) {
+    if handle != 0 {
+        (*(handle as *mut DataFramingEngine)).set_fragment_limits(
+            timeout_ns,
+            max_bytes,
+            max_packet_bytes,
+        );
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_framing_encode(
+    handle: usize,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    fragment_size: i32,
+    now_ns: i64,
+    out_packed: *mut HiddifyBuf,
+    out_err: *mut HiddifyBuf,
+) -> i32 {
+    if handle == 0 {
+        return write_err(out_err, "invalid framing handle".to_string());
+    }
+    match (*(handle as *mut DataFramingEngine)).encode(
+        slice_from_raw(payload_ptr, payload_len),
+        fragment_size,
+        now_ns,
+    ) {
+        Ok(frags) => {
+            let mut packed = Vec::new();
+            for f in frags {
+                packed.extend_from_slice(&(f.len() as u32).to_le_bytes());
+                packed.extend_from_slice(&f);
+            }
+            *out_packed = HiddifyBuf::from_vec(packed);
+            0
+        }
+        Err(e) => write_err(out_err, e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_framing_decode(
+    handle: usize,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    now_ns: i64,
+    out_complete: *mut u8,
+    out_buf: *mut HiddifyBuf,
+    out_err: *mut HiddifyBuf,
+) -> i32 {
+    if handle == 0 {
+        return write_err(out_err, "invalid framing handle".to_string());
+    }
+    match (*(handle as *mut DataFramingEngine))
+        .decode(slice_from_raw(payload_ptr, payload_len), now_ns)
+    {
+        Ok(Some(v)) => {
+            *out_complete = 1;
+            *out_buf = HiddifyBuf::from_vec(v);
+            0
+        }
+        Ok(None) => {
+            *out_complete = 0;
+            *out_buf = HiddifyBuf::empty();
+            0
+        }
+        Err(e) => write_err(out_err, e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_lz4_decompress_block(
+    in_ptr: *const u8,
+    in_len: usize,
+    out_buf: *mut HiddifyBuf,
+    out_err: *mut HiddifyBuf,
+) -> i32 {
+    match decompress_lz4_block(slice_from_raw(in_ptr, in_len)) {
+        Ok(v) => {
+            *out_buf = HiddifyBuf::from_vec(v);
+            0
+        }
+        Err(e) => write_err(out_err, e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_mss_clamp_in_place(
+    pkt_ptr: *mut u8,
+    pkt_len: usize,
+    max_segment_size: u16,
+) -> u8 {
+    if pkt_ptr.is_null() || pkt_len == 0 {
+        return 0;
+    }
+    let pkt = std::slice::from_raw_parts_mut(pkt_ptr, pkt_len);
+    if mss_clamp_apply_in_place(pkt, max_segment_size) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_rel_out_new() -> usize {
+    Box::into_raw(Box::new(OutgoingReliableState::new())) as usize
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_rel_out_free(handle: usize) {
+    if handle != 0 {
+        drop(Box::from_raw(handle as *mut OutgoingReliableState));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_rel_out_has_capacity(handle: usize) -> u8 {
+    if handle == 0 {
+        return 0;
+    }
+    if (*(handle as *const OutgoingReliableState)).has_send_capacity() {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_rel_out_insert(handle: usize, packet_id: u32) -> u8 {
+    if handle == 0 {
+        return 0;
+    }
+    if (*(handle as *mut OutgoingReliableState)).insert_in_flight(packet_id) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_rel_out_on_incoming(
+    handle: usize,
+    opcode: u8,
+    packet_id: u32,
+    ack_ids_ptr: *const u32,
+    ack_ids_len: usize,
+    out_removed: *mut HiddifyBuf,
+) {
+    if handle == 0 {
+        *out_removed = HiddifyBuf::empty();
+        return;
+    }
+    let acks = if ack_ids_ptr.is_null() || ack_ids_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(ack_ids_ptr, ack_ids_len)
+    };
+    let removed = (*(handle as *mut OutgoingReliableState)).on_incoming(opcode, packet_id, acks);
+    *out_removed = pack_u32_slice(&removed);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_rel_out_pending_ack_count(handle: usize) -> usize {
+    if handle == 0 {
+        return 0;
+    }
+    (*(handle as *const OutgoingReliableState)).pending_ack_count()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_rel_out_take_acks(
+    handle: usize,
+    max_count: usize,
+    out_acks: *mut HiddifyBuf,
+) {
+    if handle == 0 {
+        *out_acks = HiddifyBuf::empty();
+        return;
+    }
+    let acks = (*(handle as *mut OutgoingReliableState)).take_ack_ids(max_count);
+    *out_acks = pack_u32_slice(&acks);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_rel_out_return_acks(
+    handle: usize,
+    ack_ids_ptr: *const u32,
+    ack_ids_len: usize,
+) {
+    if handle == 0 || ack_ids_ptr.is_null() || ack_ids_len == 0 {
+        return;
+    }
+    let acks = std::slice::from_raw_parts(ack_ids_ptr, ack_ids_len);
+    (*(handle as *mut OutgoingReliableState)).return_ack_ids(acks);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_rel_out_has_in_flight(handle: usize) -> u8 {
+    if handle == 0 {
+        return 0;
+    }
+    if (*(handle as *const OutgoingReliableState)).has_in_flight() {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_rel_out_packets_ready(
+    handle: usize,
+    now_ns: i64,
+    out_ids: *mut HiddifyBuf,
+) {
+    if handle == 0 {
+        *out_ids = HiddifyBuf::empty();
+        return;
+    }
+    let ready = (*(handle as *mut OutgoingReliableState)).packets_ready_to_send(now_ns);
+    *out_ids = pack_u32_slice(&ready);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_rel_in_new() -> usize {
+    Box::into_raw(Box::new(IncomingReliableState::new())) as usize
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_rel_in_free(handle: usize) {
+    if handle != 0 {
+        drop(Box::from_raw(handle as *mut IncomingReliableState));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_rel_in_try_insert(handle: usize, packet_id: u32) -> u8 {
+    if handle == 0 {
+        return 0;
+    }
+    if (*(handle as *mut IncomingReliableState)).try_insert(packet_id) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_ovpn_rel_in_next_ordered(
+    handle: usize,
+    out_ids: *mut HiddifyBuf,
+) {
+    if handle == 0 {
+        *out_ids = HiddifyBuf::empty();
+        return;
+    }
+    let ready = (*(handle as *mut IncomingReliableState)).next_ordered_sequence();
+    *out_ids = pack_u32_slice(&ready);
 }

@@ -394,6 +394,7 @@ dependencies = [
  "hiddify-srs",
  "hiddify-sudoku",
  "hiddify-tlsspoof",
+ "hiddify-tun",
  "hiddify-vless-enc",
  "hiddify-vmess",
  "hiddify-wg",
@@ -422,6 +423,7 @@ dependencies = [
  "ctr",
  "getrandom",
  "hmac",
+ "lz4_flex",
  "md-5",
  "sha2",
 ]
@@ -464,6 +466,14 @@ dependencies = [
 
 [[package]]
 name = "hiddify-tlsspoof"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "libc",
+]
+
+[[package]]
+name = "hiddify-tun"
 version = "0.1.0"
 dependencies = [
  "getrandom",

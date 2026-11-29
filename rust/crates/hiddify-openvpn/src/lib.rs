@@ -1,9 +1,12 @@
+pub mod compression;
 pub mod control_wrap;
 pub mod data_codec;
 pub mod fragment;
 pub mod hash_hmac;
 pub mod key_method;
 pub mod lzo;
+pub mod mss_clamp;
 pub mod packet;
+pub mod reliable;
 pub mod replay;
 pub mod session_id_hmac;

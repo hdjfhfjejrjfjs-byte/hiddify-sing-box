@@ -56,6 +56,10 @@ pub mod soar_session_ffi;
 pub use soar_session_ffi::*;
 pub mod masterdns_arq_ffi;
 pub use masterdns_arq_ffi::*;
+pub mod tun_ffi;
+pub use tun_ffi::*;
+pub mod tun_tcp_ffi;
+pub use tun_tcp_ffi::*;
 
 #[repr(C)]
 pub struct HiddifyBuf {

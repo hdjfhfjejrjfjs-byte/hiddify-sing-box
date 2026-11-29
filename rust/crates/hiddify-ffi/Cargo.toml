@@ -20,4 +20,5 @@ hiddify-wg = { path = "../hiddify-wg" }
 hiddify-dns-tunnel = { path = "../hiddify-dns-tunnel" }
 hiddify-vmess = { path = "../hiddify-vmess" }
 hiddify-openvpn = { path = "../hiddify-openvpn" }
+hiddify-tun = { path = "../hiddify-tun" }
 libc = "0.2"
