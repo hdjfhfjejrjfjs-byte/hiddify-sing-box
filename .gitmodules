@@ -9,7 +9,8 @@
 	url = https://github.com/hiddify/psiphon-tls.git
 [submodule "replace/wireguard-go"]
 	path = replace/wireguard-go
-	url = https://github.com/hiddify/wireguard-go.git
+	url = https://github.com/hdjfhfjejrjfjs-byte/wireguard-go.git
+	branch = v5
 [submodule "replace/sing-vmess"]
 	path = replace/sing-vmess
 	url = https://github.com/hiddify/sing-vmess.git
@@ -24,7 +25,7 @@
 	branch = go
 [submodule "replace/amneziawg-go"]
 	path = replace/amneziawg-go
-	url = https://github.com/hiddify/amneziawg-go.git
+	url = https://github.com/hdjfhfjejrjfjs-byte/amneziawg-go.git
 	branch = v5
 [submodule "replace/sing-mux"]
 	path = replace/sing-mux
@@ -32,15 +33,15 @@
 	branch = v5
 [submodule "replace/MasterDnsVPN"]
 	path = replace/MasterDnsVPN
-	url = https://github.com/hiddify/MasterDnsVPN
+	url = https://github.com/hdjfhfjejrjfjs-byte/MasterDnsVPN.git
 	branch = hiddify
 [submodule "replace/soar"]
 	path = replace/soar
-	url = https://github.com/hiddify/soar
+	url = https://github.com/hdjfhfjejrjfjs-byte/soar.git
 	branch = hiddify
 [submodule "replace/sing"]
 	path = replace/sing
-	url = https://github.com/hiddify/sing.git
+	url = https://github.com/hdjfhfjejrjfjs-byte/sing.git
 	branch = v5
 [submodule "replace/sing-openvpn"]
 	path = replace/sing-openvpn
