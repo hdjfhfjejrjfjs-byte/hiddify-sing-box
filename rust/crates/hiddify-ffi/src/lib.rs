@@ -40,6 +40,14 @@ pub mod sudoku_ext_ffi;
 pub use sudoku_ext_ffi::*;
 pub mod net_ffi;
 pub use net_ffi::*;
+pub mod wg_ffi;
+pub use wg_ffi::*;
+pub mod domain_ffi;
+pub use domain_ffi::*;
+pub mod livekit_xpad_ffi;
+pub use livekit_xpad_ffi::*;
+pub mod dns_tunnel_ffi;
+pub use dns_tunnel_ffi::*;
 
 #[repr(C)]
 pub struct HiddifyBuf {

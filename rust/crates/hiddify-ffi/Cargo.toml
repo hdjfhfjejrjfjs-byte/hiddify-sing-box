@@ -16,4 +16,6 @@ hiddify-vless-enc = { path = "../hiddify-vless-enc" }
 hiddify-kcp = { path = "../hiddify-kcp" }
 hiddify-edgescan = { path = "../hiddify-edgescan" }
 hiddify-net = { path = "../hiddify-net" }
+hiddify-wg = { path = "../hiddify-wg" }
+hiddify-dns-tunnel = { path = "../hiddify-dns-tunnel" }
 libc = "0.2"

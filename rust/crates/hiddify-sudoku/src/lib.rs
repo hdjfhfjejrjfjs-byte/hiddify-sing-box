@@ -3,6 +3,7 @@ pub mod crypto;
 pub mod go_rand;
 pub mod httpmask;
 pub mod kip;
+pub mod livekit;
 pub mod obfs;
 
 #[cfg(test)]

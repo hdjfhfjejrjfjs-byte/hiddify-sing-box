@@ -3,12 +3,18 @@ package ipset
 import (
 	"encoding/binary"
 	"net/netip"
+	"runtime"
 	"slices"
+	"unsafe"
 
-	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing-box/hiddify/rustffi"
 
 	"go4.org/netipx"
 )
+
+// Range validation and CIDR decomposition run in Rust (libhiddify_rs, crate hiddify-srs, module
+// ipset). Contains stays in Go: it is a hot path on mmapped SRSM ranges, and a cgo call per
+// lookup would cost more than the binary search itself.
 
 type Range4 struct {
 	From uint32
@@ -46,22 +52,25 @@ func FromIPSet(set *netipx.IPSet) *Set {
 	return result
 }
 
-func FromRanges(ranges4 []Range4, ranges6 []Range6, storage any) (*Set, error) {
-	for i, ipRange := range ranges4 {
-		if ipRange.From > ipRange.To {
-			return nil, E.New("ipset: malformed range ", i)
-		}
-		if i > 0 && ranges4[i-1].To >= ipRange.From {
-			return nil, E.New("ipset: unordered range ", i)
-		}
+func rangePointers(ranges4 []Range4, ranges6 []Range6) (unsafe.Pointer, unsafe.Pointer) {
+	var p4, p6 unsafe.Pointer
+	if len(ranges4) > 0 {
+		p4 = unsafe.Pointer(&ranges4[0])
 	}
-	for i, ipRange := range ranges6 {
-		if compare16(ipRange.From, ipRange.To) > 0 {
-			return nil, E.New("ipset: malformed range ", i)
-		}
-		if i > 0 && compare16(ranges6[i-1].To, ipRange.From) >= 0 {
-			return nil, E.New("ipset: unordered range ", i)
-		}
+	if len(ranges6) > 0 {
+		p6 = unsafe.Pointer(&ranges6[0])
+	}
+	return p4, p6
+}
+
+func FromRanges(ranges4 []Range4, ranges6 []Range6, storage any) (*Set, error) {
+	p4, p6 := rangePointers(ranges4, ranges6)
+	err := rustffi.IPSetValidate(p4, len(ranges4), p6, len(ranges6))
+	runtime.KeepAlive(ranges4)
+	runtime.KeepAlive(ranges6)
+	runtime.KeepAlive(storage)
+	if err != nil {
+		return nil, err
 	}
 	return &Set{
 		ranges4: ranges4,
@@ -81,7 +90,7 @@ func (s *Set) Ranges6() []Range6 {
 func (s *Set) Contains(addr netip.Addr) bool {
 	if addr.Is4() {
 		value := binary.BigEndian.Uint32(addr.AsSlice())
-		index, found := slices.BinarySearchFunc(s.ranges4, value, func(ipRange Range4, target uint32) int {
+		_, found := slices.BinarySearchFunc(s.ranges4, value, func(ipRange Range4, target uint32) int {
 			if ipRange.From > target {
 				return 1
 			}
@@ -90,7 +99,6 @@ func (s *Set) Contains(addr netip.Addr) bool {
 			}
 			return 0
 		})
-		_ = index
 		return found
 	}
 	value := addr.As16()
@@ -124,8 +132,13 @@ func (s *Set) IPSet() *netipx.IPSet {
 	return set
 }
 
+// Prefixes returns the minimal CIDR cover, in the order netipx.IPSet.Prefixes gives it: IPv4
+// first, touching ranges merged.
 func (s *Set) Prefixes() []netip.Prefix {
-	return s.IPSet().Prefixes()
+	p4, p6 := rangePointers(s.ranges4, s.ranges6)
+	prefixes := rustffi.IPSetPrefixes(p4, len(s.ranges4), p6, len(s.ranges6))
+	runtime.KeepAlive(s)
+	return prefixes
 }
 
 func compare16(a [16]byte, b [16]byte) int {

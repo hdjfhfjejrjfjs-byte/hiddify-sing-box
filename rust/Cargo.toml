@@ -9,6 +9,8 @@ members = [
     "crates/hiddify-kcp",
     "crates/hiddify-edgescan",
     "crates/hiddify-net",
+    "crates/hiddify-wg",
+    "crates/hiddify-dns-tunnel",
     "crates/hiddify-ffi",
 ]
 

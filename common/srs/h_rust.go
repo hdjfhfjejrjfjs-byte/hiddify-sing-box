@@ -255,6 +255,8 @@ func (p *blobPacker) addSuccinct(m domain.Mmap) uint64 {
 	if len(m.Selects) > 0 {
 		p.buf.Write(unsafe.Slice((*byte)(unsafe.Pointer(&m.Selects[0])), len(m.Selects)*4))
 	}
+	// m may view Rust-owned memory that m.Storage keeps alive; hold it until the copy is done.
+	runtime.KeepAlive(m.Storage)
 	return idx
 }
 

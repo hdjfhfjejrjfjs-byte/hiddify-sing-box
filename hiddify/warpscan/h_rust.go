@@ -2,20 +2,15 @@ package warpscan
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/base64"
-	"encoding/binary"
 	"net/netip"
 	"time"
 
+	"github.com/sagernet/sing-box/hiddify/rustffi"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/wireguard-go/hiddify"
-
-	"github.com/flynn/noise"
-	"golang.org/x/crypto/blake2s"
-	"golang.org/x/crypto/curve25519"
 )
 
 // The ports Cloudflare's WARP WireGuard endpoints answer on, and their ranges.
@@ -53,8 +48,15 @@ var (
 	}
 )
 
+type wireGuardKeys struct {
+	private [32]byte
+	public  [32]byte
+	peer    [32]byte
+}
+
 // WireGuardProbe probes with a WireGuard handshake initiation made with the profile's own keys,
-// after the endpoint's noise packets when it has any, and times the handshake response.
+// after the endpoint's noise packets when it has any, and times the handshake response. The
+// Noise_IKpsk2 handshake and mac1 run in Rust (libhiddify_rs, crate hiddify-wg).
 func WireGuardProbe(dialer N.Dialer, privateKey string, peerPublicKey string, noiseOptions hiddify.NoiseOptions) (Probe, error) {
 	private, err := base64.StdEncoding.DecodeString(privateKey)
 	if err != nil || len(private) != 32 {
@@ -64,56 +66,22 @@ func WireGuardProbe(dialer N.Dialer, privateKey string, peerPublicKey string, no
 	if err != nil || len(peer) != 32 {
 		return nil, E.New("WARP scanner: invalid peer public key")
 	}
-	public, err := curve25519.X25519(private, curve25519.Basepoint)
+	public, err := rustffi.WgDerivePublicKey(private)
 	if err != nil {
 		return nil, err
 	}
-	static := noise.DHKey{Private: private, Public: public}
+	keys := wireGuardKeys{private: [32]byte(private), public: public, peer: [32]byte(peer)}
 	return func(ctx context.Context, addrPort netip.AddrPort) (time.Duration, error) {
-		return wireGuardHandshake(ctx, dialer, addrPort, static, peer, noiseOptions)
+		return wireGuardHandshake(ctx, dialer, addrPort, keys, noiseOptions)
 	}, nil
 }
 
-func wireGuardHandshake(ctx context.Context, dialer N.Dialer, addrPort netip.AddrPort, static noise.DHKey, peer []byte, noiseOptions hiddify.NoiseOptions) (time.Duration, error) {
-	ephemeral, err := noise.DH25519.GenerateKeypair(rand.Reader)
+func wireGuardHandshake(ctx context.Context, dialer N.Dialer, addrPort netip.AddrPort, keys wireGuardKeys, noiseOptions hiddify.NoiseOptions) (time.Duration, error) {
+	probe, initiation, err := rustffi.WgProbeInit(keys.private, keys.public, keys.peer, time.Now())
 	if err != nil {
 		return 0, err
 	}
-	state, err := noise.NewHandshakeState(noise.Config{
-		CipherSuite:           noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashBLAKE2s),
-		Pattern:               noise.HandshakeIK,
-		Initiator:             true,
-		StaticKeypair:         static,
-		PeerStatic:            peer,
-		Prologue:              []byte("WireGuard v1 zx2c4 Jason@zx2c4.com"),
-		PresharedKey:          make([]byte, 32),
-		PresharedKeyPlacement: 2,
-		EphemeralKeypair:      ephemeral,
-		Random:                rand.Reader,
-	})
-	if err != nil {
-		return 0, err
-	}
-	// TAI64N timestamp
-	now := time.Now()
-	timestamp := binary.BigEndian.AppendUint64(nil, uint64(4611686018427387914+now.Unix()))
-	timestamp = binary.BigEndian.AppendUint32(timestamp, uint32(now.Nanosecond()))
-	message, _, _, err := state.WriteMessage(nil, timestamp)
-	if err != nil {
-		return 0, err
-	}
-	const senderIndex = 28
-	initiation := []byte{1, 0, 0, 0}
-	initiation = binary.LittleEndian.AppendUint32(initiation, senderIndex)
-	initiation = append(initiation, message...)
-	macKey := blake2s.Sum256(append([]byte("mac1----"), peer...))
-	mac, err := blake2s.New128(macKey[:])
-	if err != nil {
-		return 0, err
-	}
-	mac.Write(initiation)
-	initiation = append(initiation, mac.Sum(nil)...)
-	initiation = append(initiation, make([]byte, 16)...)
+	defer probe.Close()
 
 	conn, err := dialer.DialContext(ctx, N.NetworkUDP, M.SocksaddrFromNetIP(addrPort))
 	if err != nil {
@@ -139,11 +107,12 @@ func wireGuardHandshake(ctx context.Context, dialer N.Dialer, addrPort netip.Add
 			return 0, err
 		}
 		// a handshake response (type 2) for our sender index
-		if n != 92 || response[0] != 2 || binary.LittleEndian.Uint32(response[8:12]) != senderIndex {
-			continue
+		matched, err := probe.Verify(response[:n])
+		if err != nil {
+			return 0, err
 		}
-		if _, _, _, err = state.ReadMessage(nil, response[12:60]); err != nil {
-			return 0, E.Cause(err, "invalid handshake response")
+		if !matched {
+			continue
 		}
 		return time.Since(start), nil
 	}

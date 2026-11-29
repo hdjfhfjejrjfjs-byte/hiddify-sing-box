@@ -52,17 +52,27 @@ do about it. Items marked **Required** break or misbehave until they are handled
   and padding range helpers), `common/sniff` (stream and packet protocol sniffers), `common/ja3`
   (JA3 TLS ClientHello fingerprinting), `common/stun` (RFC 5389/5780 STUN wire codec and
   `XOR-MAPPED-ADDRESS` decoding), `common/srs` (`.srs` v1–v5 and zero-copy `SRSM` mmap codec),
-  `common/convertor/adguard` and `common/geosite` (AdGuard rule compiler and Geosite binary codec),
-  `experimental/libbox` report sanitizer (linear-pass diagnostic text scrubber), `hiddify/rating`
-  and `hiddify/edgescan` (score ordering, coprime IP space permutation, and compact scan store
-  codec), `protocol/vless/encryption` (ML-KEM-768 + X25519 PQ handshake, AEAD framing, AES-256-CTR
-  header obfuscation, and 0-RTT ticket store), `transport/v2raykcp/kcp` (mKCP segment codec and ARQ
-  send/receive state machines), `transport/simple-obfs` (HTTP and TLS simple-obfs codecs),
-  `transport/http` and `transport/masque` (QUIC varints, HTTP/MASQUE Capsules, and URI templates),
-  `transport/call/tunnel` (VP8 tunnel obfuscator and relay framing), and `transport/sudoku`
-  (`obfs/sudoku`, `obfs/httpmask`, `crypto`, KIP control frames, address codec, session key
-  derivation, and replay protection) are implemented in the Cargo workspace under `rust/` and linked
-  through `hiddify/rustffi` (`CGO_ENABLED=1`).
+  `common/ipset` (range validation and CIDR prefix decomposition), `common/convertor/adguard` and
+  `common/geosite` (AdGuard rule compiler and Geosite binary codec), `experimental/libbox` report
+  sanitizer (linear-pass diagnostic text scrubber), `hiddify/rating` and `hiddify/edgescan` (score
+  ordering, coprime IP space permutation, and compact scan store codec), `hiddify/warpscan`
+  (WireGuard `Noise_IKpsk2` probe handshake and BLAKE2s-128 `mac1`), `protocol/vless/encryption`
+  (ML-KEM-768 + X25519 PQ handshake, AEAD framing, AES-256-CTR header obfuscation, and 0-RTT ticket
+  store), `transport/v2raykcp/kcp` (mKCP segment codec and ARQ send/receive state machines),
+  `transport/v2rayxhttp` (tokenish HPACK Huffman padding generator and validator),
+  `transport/simple-obfs` (HTTP and TLS simple-obfs codecs), `transport/http` and
+  `transport/masque` (QUIC varints, HTTP/MASQUE Capsules, and URI templates),
+  `transport/call/tunnel` (VP8 tunnel obfuscator and relay framing), `transport/call/livekit`
+  (LiveKit signaling and DataPacket protobuf wire codec), `transport/sudoku` (`obfs/sudoku`,
+  `obfs/httpmask`, `crypto`, KIP control frames, address codec, session key derivation, and replay
+  protection), plus the `replace/` fork wire codecs in `replace/wireguard-go/hiddify` and
+  `replace/amneziawg-go/device` (QUIC v1 Initial and AmneziaWG noise packet builders),
+  `replace/sing/common/domain` (LOUDS succinct domain and AdGuard matchers), `replace/soar` (DNS
+  wire, truncated-tag ChaCha20-Poly1305, Ed25519/X25519 handshake, and frame/varint codecs), and
+  `replace/MasterDnsVPN/internal/{basecodec,security,compression,vpnproto,dnsparser}` (LowerBase36/32
+  and RawBase64, stream/AEAD security codecs, pure-Rust zstd/LZ4/raw-DEFLATE compression, VPN
+  framing, and DNS parser/response/TXT transport) are implemented in the Cargo workspace under
+  `rust/` and linked against `libhiddify_rs.a` (`CGO_ENABLED=1`).
   **Required:** build the Rust static libraries first (`make rust` or `./rust/build.sh all` on Apple
   for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`,
   and `x86_64-apple-ios`; `./rust/build.sh <target-triple>` elsewhere) before running `go build`,
