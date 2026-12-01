@@ -1,3 +1,11 @@
+#![allow(
+    clippy::large_enum_variant,
+    clippy::missing_safety_doc,
+    clippy::needless_range_loop,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
+
 use std::io::{Read, Write};
 
 use flate2::read::ZlibDecoder;
@@ -251,7 +259,7 @@ pub fn read_ipset<R: Read>(
         }
     }
     ranges4.sort_by_key(|&(f, _)| f);
-    ranges6.sort_by(|a, b| a.0.cmp(&b.0));
+    ranges6.sort_by_key(|a| a.0);
 
     for (i, &(f, t)) in ranges4.iter().enumerate() {
         if f > t || (i > 0 && ranges4[i - 1].1 >= f) {
@@ -297,7 +305,7 @@ fn count_label_bitmap(label_bitmap: &[u64]) -> (usize, usize) {
             last_one = ((wi << 6) | (63 - w.leading_zeros() as usize)) as isize;
         }
     }
-    let zeros = ((last_one + 1) as isize - ones as isize).max(0) as usize;
+    let zeros = ((last_one + 1) - ones as isize).max(0) as usize;
     (ones, zeros)
 }
 
@@ -651,7 +659,7 @@ pub fn srs_read_to_srsm(raw_srs: &[u8]) -> Result<Vec<u8>, String> {
 fn check_section(data: &[u8], offset: u64, length: u64) -> Result<&[u8], String> {
     let off = offset as usize;
     let len = length as usize;
-    if offset % 8 != 0 || off > data.len() || len > data.len() - off {
+    if !offset.is_multiple_of(8) || off > data.len() || len > data.len() - off {
         return Err("rule-set mmap section out of bounds".to_string());
     }
     Ok(&data[off..off + len])
@@ -747,7 +755,7 @@ fn parse_srsm_blob(data: &[u8], blob_table: &[u8], blob_count: u64, idx: u64, wa
             let cur = &blob[16..];
             let need4 = c4.checked_mul(8).ok_or("rule-set mmap array out of bounds")?;
             let need6 = c6.checked_mul(32).ok_or("rule-set mmap array out of bounds")?;
-            if need4.checked_add(need6).map_or(true, |t| t > cur.len()) {
+            if need4.checked_add(need6).is_none_or(|t| t > cur.len()) {
                 return Err("rule-set mmap array out of bounds".to_string());
             }
             let mut ranges4 = Vec::with_capacity(c4);

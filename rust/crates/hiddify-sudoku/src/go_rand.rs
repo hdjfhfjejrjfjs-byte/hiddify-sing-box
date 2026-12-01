@@ -1,4 +1,4 @@
-/// Bit-exact port of Go math/rand rngSource + Rand.Shuffle.
+//! Additive lagged Fibonacci PRNG and Fisher-Yates shuffle.
 
 const RNG_LEN: usize = 607;
 const RNG_TAP: usize = 273;

@@ -1,4 +1,4 @@
-/// QUIC v1 / v2 / draft-29 Initial packet decryptor and ClientHello sniffer.
+//! QUIC v1 / v2 / draft-29 Initial packet decryptor and ClientHello sniffer.
 
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::Aes128;
@@ -165,7 +165,7 @@ pub fn sniff_quic(packet: &[u8], prev_ctx: &[u8]) -> SniffOutcome {
         Ok(v) => v as usize,
         Err(e) => return SniffOutcome::err(e),
     };
-    if pos.checked_add(token_len).map_or(true, |end| end > packet.len()) {
+    if pos.checked_add(token_len).is_none_or(|end| end > packet.len()) {
         return SniffOutcome::err("EOF");
     }
     pos += token_len;
@@ -175,7 +175,7 @@ pub fn sniff_quic(packet: &[u8], prev_ctx: &[u8]) -> SniffOutcome {
         Err(e) => return SniffOutcome::err(e),
     };
     let hdr_len = pos;
-    if hdr_len.checked_add(packet_len).map_or(true, |end| end > packet.len()) {
+    if hdr_len.checked_add(packet_len).is_none_or(|end| end > packet.len()) {
         return SniffOutcome::invalid();
     }
     if pos + 4 + 16 > packet.len() {
@@ -276,14 +276,13 @@ pub fn sniff_quic(packet: &[u8], prev_ctx: &[u8]) -> SniffOutcome {
                         return SniffOutcome::err("bad ack range");
                     }
                 }
-                if ftype == 0x03 {
-                    if read_uvarint(&decrypted, &mut dpos).is_err()
+                if ftype == 0x03
+                    && (read_uvarint(&decrypted, &mut dpos).is_err()
                         || read_uvarint(&decrypted, &mut dpos).is_err()
-                        || read_uvarint(&decrypted, &mut dpos).is_err()
+                        || read_uvarint(&decrypted, &mut dpos).is_err())
                     {
                         return SniffOutcome::err("bad ack ecn");
                     }
-                }
             }
             0x06 => {
                 let offset = match read_uvarint(&decrypted, &mut dpos) {
@@ -313,7 +312,7 @@ pub fn sniff_quic(packet: &[u8], prev_ctx: &[u8]) -> SniffOutcome {
                     Ok(v) => v as usize,
                     Err(_) => return SniffOutcome::err("bad close reason"),
                 };
-                if dpos.checked_add(reason_len).map_or(true, |e| e > decrypted.len()) {
+                if dpos.checked_add(reason_len).is_none_or(|e| e > decrypted.len()) {
                     return SniffOutcome::err("bad close reason");
                 }
                 dpos += reason_len;

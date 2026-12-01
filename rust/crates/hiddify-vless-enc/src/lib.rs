@@ -1,3 +1,5 @@
+#![allow(clippy::large_enum_variant, clippy::type_complexity)]
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 

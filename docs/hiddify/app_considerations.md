@@ -6,7 +6,14 @@ do about it. Items marked **Required** break or misbehave until they are handled
 
 ## Build
 
-- **Submodules.** The core now uses six forks under `replace/`, each a git submodule on its own
+- **100% Pure-Rust Cargo Workspace (`sing-box` & `libbox`).** `hiddify-sing-box` and all 29 external
+  protocol/TUN repositories are now 100% pure Rust (`Cargo.toml` at repository root, Rust 1.80+).
+  **Required:** `hiddify-core` and CI pipelines should depend directly on the `libbox` (`crates/libbox`)
+  and `sing-box` (`crates/sing-box`) Rust crates via Cargo instead of `go build` / `gomobile` / CGO
+  (`libhiddify_rs.a`). TLS uses `rustls (ring)` + `rama-boring` (BoringSSL) with zero `openssl-sys`
+  linkage, and `experimental.cache_file` uses pure-Rust `redb` (automatically recreating any legacy
+  BoltDB `cache.db` file on first launch).
+- **Submodules (historical Go reference).** The core previously used forks under `replace/`, each a git submodule on its own
   branch: `wireguard-go` (v5), `sing-tun` (dev), `gvisor` (go), `amneziawg-go` (v5), `sing-mux`
   (v5), plus the existing ones. `go.mod` and `test/go.mod` point at them with `replace`.
   **Required:** hiddify-core and every CI or gomobile build must check out submodules recursively

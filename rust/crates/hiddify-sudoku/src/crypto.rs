@@ -18,7 +18,7 @@ pub fn generate_master_key() -> Result<([u8; 32], [u8; 32]), String> {
     let mut seed = [0u8; 64];
     getrandom::getrandom(&mut seed).map_err(|e| format!("rng: {e}"))?;
     let x = Scalar::from_bytes_mod_order_wide(&seed);
-    let p = (&ED25519_BASEPOINT_POINT * &x).compress().to_bytes();
+    let p = (ED25519_BASEPOINT_POINT * x).compress().to_bytes();
     Ok((x.to_bytes(), p))
 }
 
@@ -47,7 +47,7 @@ pub fn recover_public_key(key_hex: &str) -> Result<[u8; 32], String> {
             let arr: [u8; 32] = raw.try_into().unwrap();
             let s: Option<Scalar> = Scalar::from_canonical_bytes(arr).into();
             let x = s.ok_or_else(|| "invalid scalar".to_string())?;
-            Ok((&ED25519_BASEPOINT_POINT * &x).compress().to_bytes())
+            Ok((ED25519_BASEPOINT_POINT * x).compress().to_bytes())
         }
         64 => {
             let r_arr: [u8; 32] = raw[..32].try_into().unwrap();
@@ -57,7 +57,7 @@ pub fn recover_public_key(key_hex: &str) -> Result<[u8; 32], String> {
             let k: Option<Scalar> = Scalar::from_canonical_bytes(k_arr).into();
             let k = k.ok_or_else(|| "invalid scalar k".to_string())?;
             let sum = r + k;
-            Ok((&ED25519_BASEPOINT_POINT * &sum).compress().to_bytes())
+            Ok((ED25519_BASEPOINT_POINT * sum).compress().to_bytes())
         }
         _ => Err("invalid key length: must be 32 bytes (Master) or 64 bytes (Split)".to_string()),
     }
@@ -68,7 +68,7 @@ pub fn recover_public_key(key_hex: &str) -> Result<[u8; 32], String> {
 #[derive(Clone)]
 enum CipherImpl {
     None,
-    Aes128Gcm(Aes128Gcm),
+    Aes128Gcm(Box<Aes128Gcm>),
     ChaCha20Poly1305(ChaCha20Poly1305),
 }
 
@@ -79,7 +79,7 @@ impl CipherImpl {
             "aes-128-gcm" => {
                 let c = Aes128Gcm::new_from_slice(&key_bytes[..16])
                     .map_err(|e| format!("aes init: {e}"))?;
-                Ok(Self::Aes128Gcm(c))
+                Ok(Self::Aes128Gcm(Box::new(c)))
             }
             "chacha20-poly1305" => {
                 let c = ChaCha20Poly1305::new_from_slice(&key_bytes[..32])

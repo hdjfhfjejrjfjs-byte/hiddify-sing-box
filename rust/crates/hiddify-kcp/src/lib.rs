@@ -503,11 +503,11 @@ impl KcpRecvState {
     }
 
     pub fn set(&mut self, id: u32, payload: Vec<u8>) -> bool {
-        if self.cache.contains_key(&id) {
-            false
-        } else {
-            self.cache.insert(id, payload);
+        if let std::collections::btree_map::Entry::Vacant(e) = self.cache.entry(id) {
+            e.insert(payload);
             true
+        } else {
+            false
         }
     }
 

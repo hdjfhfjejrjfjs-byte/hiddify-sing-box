@@ -29,7 +29,7 @@ pub fn huffman_encode_length(s: &[u8]) -> u64 {
     for &b in s {
         bits += HUFFMAN_CODE_LEN[b as usize] as u64;
     }
-    (bits + 7) / 8
+    bits.div_ceil(8)
 }
 
 /// Unbiased random string sampling over `charset`.
@@ -95,7 +95,7 @@ pub fn generate_tokenish_padding_base62(target_huffman_bytes: isize) -> Vec<u8> 
     const MAX_ITER: usize = 150;
 
     for _ in 0..MAX_ITER {
-        let current_len = ((total_bits + 7) / 8) as isize;
+        let current_len = total_bits.div_ceil(8) as isize;
         let diff = current_len - target_huffman_bytes;
         if diff.abs() <= VALIDATION_TOLERANCE as isize {
             return out;

@@ -1,0 +1,30 @@
+[package]
+name = "sing-box-dns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DNS wire codec, DNS transports (UDP, TCP, DoT, DoH, DoQ, DoH3, Hosts+sslip.io, FakeIP, SDNS/DNSCrypt, Group/Multi), caching client, and rule router for hiddify-sing-box"
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+dnscrypt.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+ipnet.workspace = true
+parking_lot.workspace = true
+quinn.workspace = true
+rand.workspace = true
+regex.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+sing.workspace = true
+sing-box-common.workspace = true
+sing-box-option.workspace = true
+sing-quic.workspace = true
+tokio.workspace = true
+url.workspace = true
+webpki-roots.workspace = true

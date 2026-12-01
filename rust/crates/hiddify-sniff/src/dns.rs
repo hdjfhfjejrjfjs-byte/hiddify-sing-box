@@ -1,4 +1,4 @@
-/// RFC 1035 DNS query header and wire-format message validator.
+//! RFC 1035 DNS query header and wire-format message validator.
 
 const DNS_HEADER_SIZE: usize = 12;
 

@@ -1,0 +1,132 @@
+[workspace]
+resolver = "2"
+members = [
+    "rust/crates/hiddify-tlsspoof",
+    "rust/crates/hiddify-sniff",
+    "rust/crates/hiddify-srs",
+    "rust/crates/hiddify-sudoku",
+    "rust/crates/hiddify-vless-enc",
+    "rust/crates/hiddify-kcp",
+    "rust/crates/hiddify-edgescan",
+    "rust/crates/hiddify-net",
+    "crates/sing-box-option",
+    "crates/sing-box-common",
+    "crates/sing-box-dns",
+    "crates/sing-box-route",
+    "crates/sing-box-transport",
+    "crates/sing-box-protocol",
+    "crates/sing-box",
+    "crates/libbox",
+]
+exclude = [
+    "replace",
+    "archive",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/hdjfhfjejrjfjs-byte/hiddify-sing-box"
+rust-version = "1.80"
+
+[workspace.dependencies]
+# Internal Hiddify & sing-box crates
+hiddify-tlsspoof = { path = "rust/crates/hiddify-tlsspoof" }
+hiddify-sniff = { path = "rust/crates/hiddify-sniff" }
+hiddify-srs = { path = "rust/crates/hiddify-srs" }
+hiddify-sudoku = { path = "rust/crates/hiddify-sudoku" }
+hiddify-vless-enc = { path = "rust/crates/hiddify-vless-enc" }
+hiddify-kcp = { path = "rust/crates/hiddify-kcp" }
+hiddify-edgescan = { path = "rust/crates/hiddify-edgescan" }
+hiddify-net = { path = "rust/crates/hiddify-net" }
+sing-box-option = { path = "crates/sing-box-option" }
+sing-box-common = { path = "crates/sing-box-common" }
+sing-box-dns = { path = "crates/sing-box-dns" }
+sing-box-route = { path = "crates/sing-box-route" }
+sing-box-transport = { path = "crates/sing-box-transport" }
+sing-box-protocol = { path = "crates/sing-box-protocol" }
+sing-box = { path = "crates/sing-box" }
+libbox = { path = "crates/libbox" }
+
+# Pure-Rust remote hdjfhfjejrjfjs-byte/* ecosystem crates
+sing = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing.git", branch = "v5" }
+sing-tun = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git", branch = "dev" }
+sing-openvpn = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing-openvpn.git", branch = "main" }
+sing-vmess = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing-vmess.git", branch = "dev" }
+wireguard-rs = { git = "https://github.com/hdjfhfjejrjfjs-byte/wireguard-go.git", branch = "v5" }
+amneziawg-rs = { git = "https://github.com/hdjfhfjejrjfjs-byte/amneziawg-go.git", branch = "v5" }
+soar = { git = "https://github.com/hdjfhfjejrjfjs-byte/soar.git", branch = "hiddify" }
+masterdnsvpn = { git = "https://github.com/hdjfhfjejrjfjs-byte/MasterDnsVPN.git", branch = "hiddify" }
+sing-mux = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing-mux.git", branch = "v5" }
+sing-shadowsocks = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing-shadowsocks.git", branch = "dev" }
+sing-quic = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing-quic.git", branch = "dev" }
+sing-anytls = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing-anytls.git", branch = "main" }
+sing-shadowtls = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing-shadowtls.git", branch = "dev" }
+sing-snell = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing-snell.git", branch = "main" }
+sing-cloudflared = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing-cloudflared.git", branch = "main" }
+sing-openconnect = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing-openconnect.git", branch = "dev" }
+mirage = { git = "https://github.com/hdjfhfjejrjfjs-byte/mirage.git", branch = "hiddify" }
+connect-ip = { git = "https://github.com/hdjfhfjejrjfjs-byte/connect-ip-go.git", branch = "master" }
+dnscrypt = { git = "https://github.com/hdjfhfjejrjfjs-byte/dnscrypt.git", branch = "hiddify" }
+sing-trusttunnel = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing-trusttunnel.git", branch = "dev" }
+goose-relay = { git = "https://github.com/hdjfhfjejrjfjs-byte/GooseRelayVPN.git", branch = "main" }
+vaydns = { git = "https://github.com/hdjfhfjejrjfjs-byte/vaydns.git", branch = "multidns" }
+hmrd-multi-resolver-dns = { git = "https://github.com/hdjfhfjejrjfjs-byte/hmrd_multi_resolver_dns.git", branch = "main" }
+sing-usbip = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing-usbip.git", branch = "main" }
+mieru = { git = "https://github.com/hdjfhfjejrjfjs-byte/mieru.git", branch = "main" }
+bine = { git = "https://github.com/hdjfhfjejrjfjs-byte/bine.git", branch = "master" }
+headless-client = { git = "https://github.com/hdjfhfjejrjfjs-byte/headless-client.git", branch = "main" }
+tailscale = { git = "https://github.com/hdjfhfjejrjfjs-byte/tailscale.git", branch = "dev" }
+psiphon-tunnel-core = { git = "https://github.com/hdjfhfjejrjfjs-byte/psiphon-tunnel-core.git", branch = "shirokhorshid" }
+
+# Standard pure-Rust third-party dependencies
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "json"] }
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4.5", features = ["derive", "env"] }
+flate2 = "1"
+futures-util = "0.3"
+h2 = "0.4"
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "client", "client-legacy", "server", "http1", "http2"] }
+ipnet = { version = "2.10", features = ["serde"] }
+parking_lot = "0.12"
+prost = "0.13"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rama-boring = "0.9"
+rama-boring-tokio = "0.9"
+rand = "0.8"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+redb = "2.4"
+regex = "1"
+russh = "0.49"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = "0.26"
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
+tonic = "0.12"
+url = { version = "2.5", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+webpki-roots = "0.26"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

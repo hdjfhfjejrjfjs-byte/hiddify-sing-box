@@ -7,6 +7,7 @@ an English and a Persian version.
 
 ## Features
 
+- [Pure-Rust core and libbox](features/pure-rust-core.en.md): 100% pure-Rust Tokio async engine, protocol suite and `libbox` SDK with zero Go/CGO runtime and zero OpenSSL 3 dependency.
 - [TLS fragment](features/tls-fragment.en.md): split the ClientHello into small pieces with pauses, so DPI cannot read the server name.
 - [TLS tricks](features/tls-tricks.en.md): a mixed-case server name and a padding extension in the ClientHello.
 - [REALITY in Hiddify](features/reality-hiddify.en.md): the post-quantum key share, the `key_share` option, and fragmentation on REALITY.

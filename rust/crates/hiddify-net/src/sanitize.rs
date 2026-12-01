@@ -473,7 +473,7 @@ fn scrub_ipv6(src: &[u8], dst: &mut Vec<u8>) -> bool {
                 }
                 let end = i;
                 let word_bounded =
-                    !(start > 0 && is_word(src[start - 1])) && !(end < src.len() && is_word(src[end]));
+                    !(start > 0 && is_word(src[start - 1]) || end < src.len() && is_word(src[end]));
                 if word_bounded {
                     let cand = &src[start..end];
                     let trimmed = trim_single_colons(cand);
@@ -688,7 +688,8 @@ pub fn sanitize_report_text(content: &[u8]) -> Vec<u8> {
     let mut cur = content.to_vec();
     let mut scratch = Vec::with_capacity(content.len());
 
-    let passes: [fn(&[u8], &mut Vec<u8>) -> bool; 9] = [
+    type ScrubPass = fn(&[u8], &mut Vec<u8>) -> bool;
+    let passes: [ScrubPass; 9] = [
         scrub_links,
         scrub_urls,
         scrub_uuids,

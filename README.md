@@ -96,6 +96,9 @@ its changes small and close to upstream so it can follow every sing-box release.
 
 ### Performance
 
+- [Pure-Rust core and libbox](docs/hiddify/features/pure-rust-core.en.md): the entire engine, all 26
+  inbounds, 35 outbounds, 11 endpoints, transports, DNS router, `.srs` rule-set engine and `libbox`
+  SDK run in 100% pure Rust on Tokio (`rustls` + `rama-boring` BoringSSL, zero Go/CGO, zero OpenSSL 3).
 - [Adaptive processors](docs/hiddify/features/adaptive-processors.en.md): the core runs on one Go
   processor while it has little to do and takes more under load, about half the CPU for a QUIC,
   WireGuard or OpenVPN tunnel on macOS.
@@ -115,15 +118,17 @@ Many crash, leak and stability fixes on top of sing-box, each with its commit:
 ## Building
 
 ```bash
-git clone --recursive https://github.com/hiddify/hiddify-sing-box
+git clone --recursive https://github.com/hdjfhfjejrjfjs-byte/hiddify-sing-box
 cd hiddify-sing-box
-make          # Go 1.27.3 or newer
+cargo build --release -p sing-box -p libbox   # Rust 1.80 or newer
+cargo test --workspace                        # Run full pure-Rust test suite
 ```
 
-The forks of dependencies live under `replace/` as git submodules, so clone with `--recursive`
-(or run `git submodule update --init --recursive`). The default build tags are in the `Makefile`,
-including the optional `with_kcp`, `with_sudoku`, `with_bond`, `with_call` and `with_xdrive`;
-`with_tailscale` adds another optional feature.
+All external protocol and TUN forks (`sing`, `sing-tun`, `sing-openvpn`, `sing-vmess`,
+`wireguard-go`, `amneziawg-go`, `sing-quic`, `sing-mux`, `sing-shadowsocks`, `tailscale`,
+`psiphon-tunnel-core` and others) are pure-Rust crates resolved via `Cargo.toml` (and mirrored under
+`replace/`). Every protocol (`kcp`, `sudoku`, `bond`, `call`, `xdrive`, `tailscale`, `tor`,
+`psiphon`) is included natively in the Rust workspace without requiring CGO or `gomobile`.
 
 ## Contributing
 

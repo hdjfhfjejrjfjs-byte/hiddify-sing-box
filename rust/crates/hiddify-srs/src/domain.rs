@@ -635,6 +635,10 @@ impl SuccinctSet {
         }
     }
 
+    pub fn is_owned(&self) -> bool {
+        matches!(self.storage, SuccinctStorage::Owned { .. })
+    }
+
     pub unsafe fn write_varbin(&self) -> Vec<u8> {
         let v = self.views();
         let mut out =
@@ -852,6 +856,21 @@ impl DomainMatcher {
         prefix_list.sort();
         (domain_list, prefix_list)
     }
+
+    pub fn match_domain_owned(&self, domain: &[u8]) -> bool {
+        assert!(self.set.is_owned(), "DomainMatcher must own its succinct storage");
+        unsafe { self.match_domain(domain) }
+    }
+
+    pub fn write_varbin_owned(&self) -> Vec<u8> {
+        assert!(self.set.is_owned(), "DomainMatcher must own its succinct storage");
+        unsafe { self.set.write_varbin() }
+    }
+
+    pub fn dump_owned(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        assert!(self.set.is_owned(), "DomainMatcher must own its succinct storage");
+        unsafe { self.dump() }
+    }
 }
 
 pub struct AdGuardMatcher {
@@ -968,11 +987,11 @@ impl AdGuardMatcher {
                         v.selects,
                         (next_node_id as isize) - 1,
                     ) + 1) as usize;
-                    if Self::has_with_depth(&v, &key[i..], next_node_id, next_bm_idx, depth + 1) {
+                    if Self::has_with_depth(v, &key[i..], next_node_id, next_bm_idx, depth + 1) {
                         return true;
                     }
                     for j in (i + 1)..=key_len {
-                        if Self::has_with_depth(&v, &key[j..], next_node_id, next_bm_idx, depth + 1)
+                        if Self::has_with_depth(v, &key[j..], next_node_id, next_bm_idx, depth + 1)
                         {
                             return true;
                         }
@@ -1004,7 +1023,7 @@ impl AdGuardMatcher {
                     v.selects,
                     (next_node_id as isize) - 1,
                 ) + 1) as usize;
-                return Self::has_with_depth(&v, &[], next_node_id, next_bm_idx, depth + 1);
+                return Self::has_with_depth(v, &[], next_node_id, next_bm_idx, depth + 1);
             }
             bm_idx += 1;
         }

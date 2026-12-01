@@ -1,0 +1,38 @@
+[package]
+name = "sing-box-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "V2Ray and Hiddify transports (WS, HTTP, HTTPUpgrade, gRPC Gun, QUIC, XHTTP, mKCP, XDrive, Simple-Obfs, and sing-mux) for hiddify-sing-box"
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+h2.workspace = true
+hiddify-kcp.workspace = true
+hiddify-net.workspace = true
+hiddify-sniff.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+serde_json.workspace = true
+sing.workspace = true
+sing-box-common.workspace = true
+sing-box-option.workspace = true
+sing-mux.workspace = true
+sing-quic.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+url.workspace = true
+uuid.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

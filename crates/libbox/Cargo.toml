@@ -1,0 +1,27 @@
+[package]
+name = "libbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust libbox & daemon control SDK for hiddify-core, desktop, and mobile integrations"
+
+[lib]
+name = "libbox"
+path = "src/lib.rs"
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+hiddify-net.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sing.workspace = true
+sing-box.workspace = true
+sing-box-common.workspace = true
+sing-box-option.workspace = true
+sing-box-route.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true

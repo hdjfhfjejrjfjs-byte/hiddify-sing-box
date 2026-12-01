@@ -1,0 +1,29 @@
+[package]
+name = "sing-box-route"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Protocol sniffing, binary/source rule-sets, active connection tracking, and rule-based routing engine for hiddify-sing-box"
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+hiddify-sniff.workspace = true
+hiddify-srs.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+ipnet.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sing.workspace = true
+sing-box-common.workspace = true
+sing-box-dns.workspace = true
+sing-box-option.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true

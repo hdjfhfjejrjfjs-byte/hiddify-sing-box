@@ -443,7 +443,7 @@ impl MasqueTemplate {
             }
             if in_query && operator == 0 {
                 let start_idx = literal
-                    .rfind(|c| c == '?' || c == '&')
+                    .rfind(['?', '&'])
                     .map(|idx| idx + 1)
                     .unwrap_or(0);
                 let query_key = &literal[start_idx..];

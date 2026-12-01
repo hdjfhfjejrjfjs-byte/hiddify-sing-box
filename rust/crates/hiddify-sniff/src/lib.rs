@@ -100,7 +100,7 @@ pub fn sniff_tls(mut data: &[u8]) -> SniffOutcome {
             return SniffOutcome::need_more();
         }
         let ver = u16::from_be_bytes([data[1], data[2]]);
-        if ver < 0x0300 || ver > 0x0304 {
+        if !(0x0300..=0x0304).contains(&ver) {
             return SniffOutcome::err("tls: unsupported record version");
         }
         if data.len() < 5 {
@@ -111,10 +111,8 @@ pub fn sniff_tls(mut data: &[u8]) -> SniffOutcome {
             return SniffOutcome::err("tls: record overflow");
         }
         if data.len() < 5 + rec_len {
-            if !hs_buf.is_empty() || (data.len() > 5 && data[5] != 0x01) {
-                if hs_buf.is_empty() && data[5] != 0x01 {
-                    return SniffOutcome::err("tls: unexpected handshake type");
-                }
+            if hs_buf.is_empty() && data.len() > 5 && data[5] != 0x01 {
+                return SniffOutcome::err("tls: unexpected handshake type");
             }
             return SniffOutcome::need_more();
         }
@@ -128,7 +126,7 @@ fn parse_tls_client_hello_body(body: &[u8]) -> SniffOutcome {
         return SniffOutcome::err("tls: truncated client hello");
     }
     let client_ver = u16::from_be_bytes([body[0], body[1]]);
-    if client_ver < 0x0300 || client_ver > 0x0304 {
+    if !(0x0300..=0x0304).contains(&client_ver) {
         return SniffOutcome::err("tls: unsupported client version");
     }
     let sid_len = body[34] as usize;
@@ -138,7 +136,7 @@ fn parse_tls_client_hello_body(body: &[u8]) -> SniffOutcome {
     let mut pos = 35 + sid_len;
     let cs_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2;
-    if cs_len < 2 || cs_len % 2 != 0 || pos + cs_len + 1 > body.len() {
+    if cs_len < 2 || !cs_len.is_multiple_of(2) || pos + cs_len + 1 > body.len() {
         return SniffOutcome::err("tls: invalid cipher suites");
     }
     pos += cs_len;
@@ -357,7 +355,7 @@ pub fn sniff_dtls(packet: &[u8]) -> SniffOutcome {
 pub fn sniff_ssh(data: &[u8]) -> SniffOutcome {
     const PREFIX: &[u8] = b"SSH-2.0-";
     let check_len = data.len().min(PREFIX.len());
-    if &data[..check_len] != &PREFIX[..check_len] {
+    if data[..check_len] != PREFIX[..check_len] {
         return SniffOutcome::invalid();
     }
     if data.len() < PREFIX.len() {
@@ -469,7 +467,7 @@ pub fn sniff_bittorrent(data: &[u8]) -> SniffOutcome {
     const HEADER: &[u8] = b"BitTorrent protocol";
     let rest = &data[1..];
     let n = rest.len().min(HEADER.len());
-    if &rest[..n] != &HEADER[..n] {
+    if rest[..n] != HEADER[..n] {
         return SniffOutcome::invalid();
     }
     if n < HEADER.len() {

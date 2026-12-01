@@ -203,11 +203,10 @@ pub fn parse_adguard_rules(input: &str) -> Result<AdGuardParsed, String> {
                             accepted = true;
                             is_important = true;
                         }
-                        "dnsrewrite" => {
-                            if parts.len() == 2 && is_unspecified_ip(parts[1]) == Some(true) {
+                        "dnsrewrite"
+                            if parts.len() == 2 && is_unspecified_ip(parts[1]) == Some(true) => {
                                 accepted = true;
                             }
-                        }
                         _ => {}
                     }
                 }

@@ -9,6 +9,7 @@
 
 ## قابلیت‌ها
 
+- [هستهٔ خالص Rust و libbox](features/pure-rust-core.fa.md): موتور ناهمگام ۱۰۰٪ خالص Rust بر پایهٔ Tokio، مجموعهٔ کامل پروتکل‌ها و کیت `libbox` بدون وابستگی به Go/CGO و OpenSSL 3.
 - [تکه‌تکه کردن TLS](features/tls-fragment.fa.md): ClientHello را با مکث به تکه‌های کوچک تقسیم می‌کند تا DPI نتواند نام سرور را بخواند.
 - [ترفندهای TLS](features/tls-tricks.fa.md): نام سرور با حروف بزرگ و کوچک درهم و یک افزونهٔ padding در ClientHello.
 - [REALITY در هیدیفای](features/reality-hiddify.fa.md): key share پساکوانتومی، گزینهٔ `key_share` و تکه‌تکه کردن روی REALITY.

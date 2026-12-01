@@ -31,7 +31,7 @@ pub struct StunParsedResponse {
 
 #[inline]
 pub fn padding_len(n: usize) -> usize {
-    if n % 4 == 0 {
+    if n.is_multiple_of(4) {
         0
     } else {
         4 - (n % 4)

@@ -1,4 +1,5 @@
-/// RFC 791 / RFC 8200 / RFC 793 / RFC 1071 IPv4/IPv6 + TCP segment encoder and parser.
+//! RFC 791 / RFC 8200 / RFC 793 / RFC 1071 IPv4/IPv6 + TCP segment encoder and parser.
+#![allow(clippy::too_many_arguments)]
 
 pub const DEFAULT_TTL: u8 = 64;
 pub const DEFAULT_WINDOW_SIZE: u16 = 0xFFFF;

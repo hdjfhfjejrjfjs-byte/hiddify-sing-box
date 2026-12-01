@@ -1,4 +1,4 @@
-/// Exact port of common/ja3/parser.go ClientHello segment parser.
+//! ClientHello JA3 segment parser.
 
 pub const GREASE_BITMASK: u16 = 0x0F0F;
 const TLS_VERSION_BITMASK: u16 = 0xFFFC;
