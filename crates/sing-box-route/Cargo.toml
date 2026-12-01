@@ -9,6 +9,7 @@ description = "Protocol sniffing, binary/source rule-sets, active connection tra
 async-trait.workspace = true
 bytes.workspace = true
 flate2.workspace = true
+hiddify-net.workspace = true
 hiddify-sniff.workspace = true
 hiddify-srs.workspace = true
 http.workspace = true

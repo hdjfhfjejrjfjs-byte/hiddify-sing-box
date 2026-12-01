@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use sing::{BoxStream, Socksaddr};
 use sing_box_common::adapter::{
-    DnsTransportManager, EndpointManager, InboundContext, OutboundManager, Router,
+    DnsTransportManager, EndpointManager, InboundContext, OutboundManager, Router, WarpProfileStore,
 };
 use sing_box_common::dialer::accept_proxy_protocol;
 use sing_box_common::log::ContextLogger;
@@ -23,6 +23,8 @@ pub struct ProtocolContext {
     pub dns_router: Arc<DnsRouter>,
     pub router: Arc<dyn Router>,
     pub monitoring: Arc<MonitoringHub>,
+    pub interface_monitor: Option<Arc<dyn sing_tun::DefaultInterfaceMonitor>>,
+    pub warp_store: Option<Arc<dyn WarpProfileStore>>,
     pub logger: ContextLogger,
 }
 

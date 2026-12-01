@@ -14,13 +14,13 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use regex::Regex;
 use sing::{
-    ArcPacketConn, BoxStream, CancelToken, PacketBuf, SocksHost, Socksaddr, SystemDialer, Dialer,
+    ArcPacketConn, BoxStream, CancelToken, PacketBuf, SocksHost, Socksaddr,
 };
 use sing_box_common::adapter::{
     ConnectionTracker, EndpointManager, InboundContext, Lifecycle, Outbound, OutboundManager,
-    PreMatchAction, PreMatchResult, Router, RuleSet, StartStage,
+    PreMatchAction, PreMatchResult, ProcessInfo, Router, RuleSet, StartStage,
 };
-use sing_box_common::dialer::FinalMaskChain;
+use sing_box_common::dialer::{FinalMaskChain, build_system_dialer_with_hooks};
 use sing_box_common::log::ContextLogger;
 use sing_box_common::monitoring::MonitoringHub;
 use sing_box_dns::{DnsRouter, normalize_fqdn};
@@ -30,6 +30,7 @@ use sing_box_option::constant::{
     RULE_ACTION_HIJACK_DNS, RULE_ACTION_REJECT, RULE_ACTION_RESOLVE, RULE_ACTION_ROUTE,
     RULE_ACTION_ROUTE_OPTIONS, RULE_ACTION_SNIFF, UDP_TIMEOUT,
 };
+use sing_box_option::protocol::DialerOptions;
 use sing_box_option::route::{
     RawDefaultRule, RawRouteOptionsActionOptions, RouteOptions, Rule, RuleAction,
 };
@@ -469,6 +470,7 @@ struct RouterState {
     rule_sets: HashMap<String, Arc<ManagedRuleSet>>,
     final_outbound: String,
     ipv6_fallback: bool,
+    find_process: bool,
 }
 
 #[derive(Clone)]
@@ -554,6 +556,7 @@ impl BoxRouter {
             rule_sets,
             final_outbound: options.final_outbound.clone(),
             ipv6_fallback: options.ipv6_fallback,
+            find_process: options.find_process,
         })
     }
 
@@ -743,6 +746,42 @@ impl BoxRouter {
         }
     }
 
+    fn populate_process_info(&self, ctx: &mut InboundContext) {
+        if ctx.process_info.is_some() || !self.state.read().find_process {
+            return;
+        }
+        let Some(src_sa) = ctx.source.socket_addr() else {
+            return;
+        };
+        let dst_sa = ctx
+            .destination
+            .socket_addr()
+            .unwrap_or_else(|| std::net::SocketAddr::new(src_sa.ip(), ctx.destination.port));
+        if let Some(hooks) = self.outbound_manager.platform_hooks() {
+            if let Some(pinfo) = hooks.find_process_info(&ctx.network, src_sa, dst_sa) {
+                ctx.process_info = Some(pinfo);
+                return;
+            }
+        }
+        let proto = if ctx.network.eq_ignore_ascii_case("udp") {
+            17
+        } else {
+            6
+        };
+        if let Some(owner) =
+            hiddify_net::sys_metrics::find_socket_owner(proto, src_sa.ip(), src_sa.port())
+        {
+            ctx.process_info = Some(ProcessInfo {
+                process_id: owner.pid,
+                user_id: owner.uid,
+                user_name: owner.user_name,
+                process_name: owner.process_name,
+                process_path: owner.process_path,
+                package_names: Vec::new(),
+            });
+        }
+    }
+
     async fn evaluate_rules_for_stream(
         &self,
         cancel: &CancelToken,
@@ -750,6 +789,7 @@ impl BoxRouter {
         ctx: &mut InboundContext,
     ) -> io::Result<(BoxStream, RouteDecision)> {
         self.unmap_destination_domain(ctx);
+        self.populate_process_info(ctx);
         let clash_mode = self.clash_mode.read().clone();
         let rule_count = self.state.read().rules.len();
 
@@ -1023,9 +1063,11 @@ impl Router for BoxRouter {
                     .await
             }
             RouteDecision::Bypass => {
-                let mut upstream = SystemDialer::new()
-                    .dial_stream(&cancel, &ctx.destination)
-                    .await?;
+                let dialer = build_system_dialer_with_hooks(
+                    &DialerOptions::default(),
+                    self.outbound_manager.platform_hooks(),
+                );
+                let mut upstream = dialer.dial_stream(&cancel, &ctx.destination).await?;
                 let _ = tokio::select! {
                     _ = cancel.cancelled() => Ok((0, 0)),
                     r = tokio::io::copy_bidirectional(&mut inbound_stream, &mut upstream) => r,
@@ -1057,6 +1099,7 @@ impl Router for BoxRouter {
             ctx.network = "udp".into();
         }
         self.unmap_destination_domain(&mut ctx);
+        self.populate_process_info(&mut ctx);
 
         // Read first UDP packet so sniff & hijack-dns rules can inspect payload immediately
         let mut first_buf = PacketBuf::with_size(65535);
@@ -1194,9 +1237,11 @@ impl Router for BoxRouter {
                 Ok(())
             }
             RouteDecision::Bypass => {
-                let upstream = SystemDialer::new()
-                    .listen_packet(&cancel, &ctx.destination)
-                    .await?;
+                let dialer = build_system_dialer_with_hooks(
+                    &DialerOptions::default(),
+                    self.outbound_manager.platform_hooks(),
+                );
+                let upstream = dialer.listen_packet(&cancel, &ctx.destination).await?;
                 relay_udp_bidirectional(&cancel, conn, upstream, first_buf, first_dst, idle_timeout)
                     .await
             }

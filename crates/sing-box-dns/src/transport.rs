@@ -127,6 +127,42 @@ impl DnsTransportManager for DnsTransportRegistry {
         self.order.read().first().cloned()
     }
 
+    fn direct_fallback_transport(&self) -> Option<Arc<dyn DnsTransport>> {
+        let is_direct_leaf = |t: &Arc<dyn DnsTransport>| -> bool {
+            let ty = t.transport_type();
+            ty != DNS_TYPE_GROUP
+                && ty != DNS_TYPE_MULTI
+                && ty != DNS_TYPE_FAKEIP
+                && ty != DNS_TYPE_HOSTS
+                && t.dependencies()
+                    .iter()
+                    .all(|d| d.is_empty() || d == sing_box_option::constant::TYPE_DIRECT)
+        };
+
+        if let Some(def) = self.default_transport() {
+            if is_direct_leaf(&def) {
+                return Some(def);
+            }
+        }
+
+        let map = self.map.read();
+        for preferred in ["dns-direct", "dns-local", "local"] {
+            if let Some(t) = map.get(preferred) {
+                if is_direct_leaf(t) {
+                    return Some(Arc::clone(t));
+                }
+            }
+        }
+        drop(map);
+
+        for t in self.order.read().iter() {
+            if is_direct_leaf(t) {
+                return Some(Arc::clone(t));
+            }
+        }
+        None
+    }
+
     fn transports(&self) -> Vec<Arc<dyn DnsTransport>> {
         self.order.read().clone()
     }
@@ -1493,10 +1529,10 @@ impl GroupDnsTransport {
                 .as_duration()
                 .unwrap_or(DEFAULT_GROUP_ERROR_TTL),
             win_ttl: opts.win_ttl.as_duration().unwrap_or(DEFAULT_GROUP_WIN_TTL),
-            member_timeout: opts
-                .member_timeout
-                .as_duration()
-                .unwrap_or(Duration::from_secs(5)),
+            member_timeout: opts.member_timeout.as_duration().unwrap_or(match mode {
+                GroupMode::Sequential => Duration::from_secs(2),
+                _ => Duration::from_secs(5),
+            }),
             state: Mutex::new(GroupModeState {
                 failed_until: HashMap::new(),
                 current: String::new(),

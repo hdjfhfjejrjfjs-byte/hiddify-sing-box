@@ -24,8 +24,9 @@ pub use daemon::{
 };
 pub use platform::{
     ConnectionOwner, DefaultPlatformInterface, INTERFACE_TYPE_CELLULAR, INTERFACE_TYPE_ETHERNET,
-    INTERFACE_TYPE_OTHER, INTERFACE_TYPE_WIFI, NetworkInterface, Notification, OverrideOptions,
-    PlatformInterface, PlatformUser, WIFIState, default_platform_interface,
+    INTERFACE_TYPE_OTHER, INTERFACE_TYPE_WIFI, InterfaceUpdateListener, NetworkInterface,
+    Notification, OverrideOptions, PlatformHooksBridge, PlatformInterface, PlatformUser, WIFIState,
+    default_platform_interface,
 };
 pub use report::{
     CRASH_REPORTS_DIR, MAX_REPORTS, MAX_REPORTS_SIZE_BYTES, OOM_REPORTS_DIR, POWER_REPORTS_DIR,

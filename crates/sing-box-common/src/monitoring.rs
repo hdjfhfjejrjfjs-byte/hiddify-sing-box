@@ -182,7 +182,7 @@ impl MonitoringHub {
         let url_test_timeout = opts
             .url_test_timeout
             .as_duration()
-            .unwrap_or(Duration::from_secs(5));
+            .unwrap_or(Duration::from_secs(10));
 
         let on_demand_timeouts: Vec<Duration> = if opts.on_demand_timeouts.is_empty() {
             vec![
@@ -282,21 +282,30 @@ impl MonitoringHub {
         outbound: &Arc<dyn Outbound>,
         override_url: Option<&str>,
     ) -> io::Result<u16> {
-        let target_url = match override_url {
-            Some(u) if !u.is_empty() => u.to_string(),
-            _ => self
-                .urls
-                .read()
-                .first()
-                .cloned()
-                .unwrap_or_else(|| DEFAULT_URLTEST_URL.to_string()),
+        let candidate_urls: Vec<String> = match override_url {
+            Some(u) if !u.is_empty() => vec![u.to_string()],
+            _ => {
+                let list: Vec<String> = self.urls.read().iter().take(3).cloned().collect();
+                if list.is_empty() {
+                    vec![DEFAULT_URLTEST_URL.to_string()]
+                } else {
+                    list
+                }
+            }
         };
 
-        let res = tokio::time::timeout(
-            self.url_test_timeout,
-            perform_http_url_test(cancel, outbound.as_ref(), &target_url, self.unified_delay),
-        )
-        .await;
+        let mut res: Result<io::Result<u16>, tokio::time::error::Elapsed> =
+            Ok(Err(io::Error::other("no URL test targets")));
+        for target_url in &candidate_urls {
+            res = tokio::time::timeout(
+                self.url_test_timeout,
+                perform_http_url_test(cancel, outbound.as_ref(), target_url, self.unified_delay),
+            )
+            .await;
+            if matches!(res, Ok(Ok(_))) || cancel.is_cancelled() {
+                break;
+            }
+        }
 
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)

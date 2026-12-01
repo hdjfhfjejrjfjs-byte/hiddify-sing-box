@@ -295,11 +295,16 @@ impl Lifecycle for OomKillerBoxService {
                     _ = tok.cancelled() => break,
                     _ = iv.tick() => {}
                 }
-                let est = (mgr.active_count() as u64) * 65536;
-                if est > limit {
+                let real_mem = hiddify_net::sys_metrics::process_memory_bytes();
+                let used = if real_mem > 0 {
+                    real_mem
+                } else {
+                    (mgr.active_count() as u64) * 65536
+                };
+                if used > limit {
                     let closed = mgr.close_all_connections();
                     log.warn(format!(
-                        "oom-killer: estimated connection footprint {est}B > {limit}B; closed {closed} connections"
+                        "oom-killer: memory footprint {used}B > {limit}B; closed {closed} connections"
                     ));
                 }
             }

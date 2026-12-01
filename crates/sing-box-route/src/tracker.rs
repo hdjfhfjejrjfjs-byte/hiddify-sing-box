@@ -98,6 +98,17 @@ impl ConnectionManager {
         self.core.total_download.load(Ordering::Relaxed)
     }
 
+    pub fn outbound_traffic(&self, tag: &str) -> (u64, u64) {
+        if let Some(pair) = self.core.outbound_stats.read().get(tag) {
+            (
+                pair.uplink.load(Ordering::Relaxed),
+                pair.downlink.load(Ordering::Relaxed),
+            )
+        } else {
+            (0, 0)
+        }
+    }
+
     pub fn active_count(&self) -> usize {
         self.core.active.read().len()
     }

@@ -221,11 +221,14 @@ impl ObservableLogFactory {
         }
         let _ = self.tx.send(entry.clone());
 
+        let line = entry.format_line(self.timestamp);
         if let Some(ref mut f) = *self.file.lock() {
-            let line = entry.format_line(self.timestamp);
             let _ = writeln!(f, "{line}");
-        } else if self.write_stderr {
-            let line = entry.format_line(self.timestamp);
+            let _ = f.flush();
+            if level >= LogLevel::Warn {
+                let _ = writeln!(io::stderr(), "{line}");
+            }
+        } else if self.write_stderr || level >= LogLevel::Warn {
             let _ = writeln!(io::stderr(), "{line}");
         }
     }

@@ -1185,11 +1185,19 @@ impl SocksOutbound {
         } else {
             vec![opts.dialer.detour.clone()]
         };
-        let base = build_dialer(
+        let mut base = build_dialer(
             &opts.dialer,
             Some(Arc::clone(&ctx.outbound_manager)),
             Some(ctx.dns_manager()),
         )?;
+        if let Some(ref tls_opts) = opts.tls {
+            if let Some(tls_conn) = build_client_tls(&opts.server.server, tls_opts)? {
+                base = Arc::new(TlsDialer {
+                    inner: base,
+                    tls: tls_conn,
+                });
+            }
+        }
         let client = SocksClient::new(
             ArcDialerRef(base),
             server_addr,

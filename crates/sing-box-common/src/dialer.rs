@@ -23,12 +23,21 @@ use sing_box_option::tls::{TLSFragmentOptions, TLSTricksOptions};
 use sing_box_option::transport::{FinalMaskItem, FinalMaskOptions};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use crate::adapter::{DnsTransportManager, OutboundManager};
+use crate::adapter::{DnsTransportManager, OutboundManager, PlatformHooks};
 
 const PROXY_V2_MAGIC: [u8; 12] = *b"\r\n\r\n\0\r\nQUIT\n";
 
 /// Builds a `sing::SystemDialer` from `DialerOptions`.
 pub fn build_system_dialer(opts: &DialerOptions) -> SystemDialer {
+    build_system_dialer_inner(opts, None, None, false)
+}
+
+fn build_system_dialer_inner(
+    opts: &DialerOptions,
+    hooks: Option<&Arc<dyn PlatformHooks>>,
+    outbound_manager: Option<&Arc<dyn OutboundManager>>,
+    skip_interface_bind: bool,
+) -> SystemDialer {
     let bind_ipv4 = opts.inet4_bind_address.and_then(|ip| match ip {
         IpAddr::V4(v4) => Some(v4),
         IpAddr::V6(_) => None,
@@ -37,19 +46,61 @@ pub fn build_system_dialer(opts: &DialerOptions) -> SystemDialer {
         IpAddr::V6(v6) => Some(v6),
         IpAddr::V4(_) => None,
     });
+
+    let mut bind_interface = if skip_interface_bind || opts.bind_interface.is_empty() {
+        None
+    } else {
+        Some(opts.bind_interface.clone())
+    };
+    let mut bind_interface_index = None;
+    let mut protect_func = None;
+
+    if let Some(h) = hooks {
+        if !skip_interface_bind && bind_interface.is_none() && h.under_network_extension() {
+            if let Some(def_if) = h.default_interface() {
+                if !def_if.name.is_empty() && !def_if.name.starts_with("utun") {
+                    bind_interface = Some(def_if.name);
+                }
+                if let Some(idx) = def_if.index.filter(|&i| i > 0) {
+                    bind_interface_index = Some(idx);
+                }
+            }
+        }
+        #[cfg(unix)]
+        if h.use_protect_socket() {
+            let h_clone = Arc::clone(h);
+            protect_func = Some(Arc::new(move |fd: i32| h_clone.protect_socket(fd)) as _);
+        }
+    }
+
+    if !skip_interface_bind && bind_interface.is_none() && bind_interface_index.is_none() {
+        if let Some(def_if) = outbound_manager.and_then(|m| m.default_interface_bind()) {
+            if !def_if.name.is_empty() && !def_if.name.starts_with("utun") {
+                bind_interface = Some(def_if.name);
+            }
+            if let Some(idx) = def_if.index.filter(|&i| i > 0) {
+                bind_interface_index = Some(idx);
+            }
+        }
+    }
+
+    let effective_mark = if opts.routing_mark.0 != 0 {
+        opts.routing_mark.0
+    } else {
+        outbound_manager
+            .map(|m| m.default_routing_mark())
+            .unwrap_or(0)
+    };
+
     let control = SocketControl {
-        bind_interface: if opts.bind_interface.is_empty() {
-            None
-        } else {
-            Some(opts.bind_interface.clone())
-        },
-        bind_interface_index: None,
+        bind_interface,
+        bind_interface_index,
         bind_ipv4,
         bind_ipv6,
-        routing_mark: if opts.routing_mark.0 == 0 {
+        routing_mark: if effective_mark == 0 {
             None
         } else {
-            Some(opts.routing_mark.0)
+            Some(effective_mark)
         },
         reuse_addr: opts.reuse_addr,
         tcp_nodelay: true,
@@ -63,7 +114,7 @@ pub fn build_system_dialer(opts: &DialerOptions) -> SystemDialer {
         udp_fragment: opts.udp_fragment,
         recv_buffer_size: None,
         send_buffer_size: None,
-        protect_func: None,
+        protect_func,
     };
     SystemDialer {
         control,
@@ -82,13 +133,84 @@ pub fn build_system_dialer(opts: &DialerOptions) -> SystemDialer {
     }
 }
 
+fn is_loopback_destination(destination: &Socksaddr) -> bool {
+    match &destination.host {
+        SocksHost::Empty => false,
+        SocksHost::Ipv4(ip) => ip.is_loopback(),
+        SocksHost::Ipv6(ip) => ip.is_loopback(),
+        SocksHost::Fqdn(d) => d.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+/// System dialer that dynamically evaluates `PlatformHooks` and `OutboundManager` default egress
+/// interface (`route.auto_detect_interface` / `NWPathMonitor` / socket protection) on every dial
+/// so Wi-Fi/Cellular/Ethernet handoffs never loop into `utun`.
+pub struct PlatformSystemDialer {
+    pub opts: DialerOptions,
+    pub hooks: Option<Arc<dyn PlatformHooks>>,
+    pub outbound_manager: Option<Arc<dyn OutboundManager>>,
+}
+
+#[async_trait]
+impl Dialer for PlatformSystemDialer {
+    async fn dial_stream(
+        &self,
+        cancel: &CancelToken,
+        destination: &Socksaddr,
+    ) -> io::Result<BoxStream> {
+        let skip_bind = is_loopback_destination(destination);
+        build_system_dialer_inner(
+            &self.opts,
+            self.hooks.as_ref(),
+            self.outbound_manager.as_ref(),
+            skip_bind,
+        )
+        .dial_stream(cancel, destination)
+        .await
+    }
+
+    async fn listen_packet(
+        &self,
+        cancel: &CancelToken,
+        destination: &Socksaddr,
+    ) -> io::Result<ArcPacketConn> {
+        let skip_bind = is_loopback_destination(destination);
+        build_system_dialer_inner(
+            &self.opts,
+            self.hooks.as_ref(),
+            self.outbound_manager.as_ref(),
+            skip_bind,
+        )
+        .listen_packet(cancel, destination)
+        .await
+    }
+}
+
+pub fn build_system_dialer_with_hooks(
+    opts: &DialerOptions,
+    hooks: Option<Arc<dyn PlatformHooks>>,
+) -> Arc<dyn Dialer> {
+    match hooks {
+        Some(h) => Arc::new(PlatformSystemDialer {
+            opts: opts.clone(),
+            hooks: Some(h),
+            outbound_manager: None,
+        }),
+        None => Arc::new(build_system_dialer(opts)),
+    }
+}
+
 /// Builds a full composable `Arc<dyn Dialer>` honoring `detour`, `tls_fragment`, `finalmask`,
-/// and `domain_resolver` / `domain_strategy`.
+/// and `domain_resolver` / `route.default_domain_resolver` / `domain_strategy`.
 pub fn build_dialer(
     opts: &DialerOptions,
     outbound_manager: Option<Arc<dyn OutboundManager>>,
     dns_manager: Option<Arc<dyn DnsTransportManager>>,
 ) -> Result<Arc<dyn Dialer>, String> {
+    let hooks = outbound_manager.as_ref().and_then(|m| m.platform_hooks());
+    let default_resolver = outbound_manager
+        .as_ref()
+        .and_then(|m| m.default_domain_resolver());
     let base: Arc<dyn Dialer> = if !opts.detour.is_empty() {
         let mgr = outbound_manager.ok_or_else(|| {
             format!(
@@ -99,6 +221,12 @@ pub fn build_dialer(
         Arc::new(DetourDialer {
             outbound_manager: mgr,
             target_tag: opts.detour.clone(),
+        })
+    } else if hooks.is_some() || outbound_manager.is_some() {
+        Arc::new(PlatformSystemDialer {
+            opts: opts.clone(),
+            hooks,
+            outbound_manager,
         })
     } else {
         Arc::new(build_system_dialer(opts))
@@ -116,14 +244,11 @@ pub fn build_dialer(
 
     if opts.detour.is_empty() {
         if let Some(dns_mgr) = dns_manager {
-            let server_tag = opts
-                .domain_resolver
-                .as_ref()
+            let effective_resolver = opts.domain_resolver.as_ref().or(default_resolver.as_ref());
+            let server_tag = effective_resolver
                 .map(|r| r.server.clone())
                 .unwrap_or_default();
-            let strategy = opts
-                .domain_resolver
-                .as_ref()
+            let strategy = effective_resolver
                 .map(|r| r.strategy)
                 .filter(|s| !s.is_default())
                 .unwrap_or(opts.domain_strategy);
@@ -181,6 +306,12 @@ impl Dialer for DetourDialer {
     }
 }
 
+tokio::task_local! {
+    static RESOLVE_DIALER_DEPTH: std::cell::Cell<u8>;
+}
+
+const MAX_RESOLVE_DIALER_DEPTH: u8 = 4;
+
 /// DNS-resolving dialer wrapper (`common/dialer/resolve.go` parity).
 pub struct ResolveDialer {
     pub inner: Arc<dyn Dialer>,
@@ -192,27 +323,57 @@ pub struct ResolveDialer {
 
 impl ResolveDialer {
     async fn resolve_domain(&self, cancel: &CancelToken, domain: &str) -> io::Result<Vec<IpAddr>> {
-        let transport = if !self.server_tag.is_empty() {
-            self.dns_manager.transport(&self.server_tag)
-        } else {
-            self.dns_manager.default_transport()
-        };
-        if let Some(tr) = transport {
-            let mut ips = Vec::new();
-            let want_v4 = !matches!(self.strategy, DomainStrategy::IPv6Only);
-            let want_v6 = !matches!(self.strategy, DomainStrategy::IPv4Only);
-            if want_v4 {
-                if let Ok(resp) = tr.exchange(cancel, &encode_simple_dns_query(domain, 1)).await {
-                    ips.extend(parse_simple_dns_ips(&resp));
+        let depth = RESOLVE_DIALER_DEPTH
+            .try_with(|c| c.get())
+            .unwrap_or(0);
+        if depth >= MAX_RESOLVE_DIALER_DEPTH + 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cyclic DNS resolution detected for {domain}"),
+            ));
+        }
+
+        if depth < MAX_RESOLVE_DIALER_DEPTH {
+            let transport = if !self.server_tag.is_empty() {
+                self.dns_manager.transport(&self.server_tag)
+            } else {
+                self.dns_manager.direct_fallback_transport()
+            };
+            if let Some(tr) = transport {
+                let want_v4 = !matches!(self.strategy, DomainStrategy::IPv6Only);
+                let want_v6 = !matches!(self.strategy, DomainStrategy::IPv4Only);
+                let ips = RESOLVE_DIALER_DEPTH
+                    .scope(std::cell::Cell::new(depth + 1), async {
+                        let q4 = async {
+                            if want_v4 {
+                                tr.exchange(cancel, &encode_simple_dns_query(domain, 1))
+                                    .await
+                                    .ok()
+                                    .map(|resp| parse_simple_dns_ips(&resp))
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            }
+                        };
+                        let q6 = async {
+                            if want_v6 {
+                                tr.exchange(cancel, &encode_simple_dns_query(domain, 28))
+                                    .await
+                                    .ok()
+                                    .map(|resp| parse_simple_dns_ips(&resp))
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            }
+                        };
+                        let (mut r4, r6) = tokio::join!(q4, q6);
+                        r4.extend(r6);
+                        r4
+                    })
+                    .await;
+                if !ips.is_empty() {
+                    return Ok(ips);
                 }
-            }
-            if want_v6 {
-                if let Ok(resp) = tr.exchange(cancel, &encode_simple_dns_query(domain, 28)).await {
-                    ips.extend(parse_simple_dns_ips(&resp));
-                }
-            }
-            if !ips.is_empty() {
-                return Ok(ips);
             }
         }
         let addrs: Vec<IpAddr> = tokio::net::lookup_host((domain, 0u16))

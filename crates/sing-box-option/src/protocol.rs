@@ -1589,6 +1589,8 @@ pub struct SOCKSOutboundOptions {
     pub network: NetworkList,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_over_tcp: Option<UDPOverTCPOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<OutboundTLSOptions>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

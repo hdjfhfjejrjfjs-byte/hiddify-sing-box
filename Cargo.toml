@@ -128,5 +128,5 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 panic = "abort"

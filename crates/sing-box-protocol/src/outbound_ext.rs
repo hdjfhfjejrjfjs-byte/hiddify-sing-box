@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use amneziawg_rs::{AwgStreamDialer, DeviceConfig, DialerOptions as AwgDialerOptions, PeerConfig, gen_ipc_string, parse_ip_prefixes};
 use async_trait::async_trait;
 use bine::{TorOutbound as BineTorOutbound, TorStartConfig};
 use bytes::{Buf, BytesMut};
@@ -2087,16 +2086,14 @@ pub struct LegacyWireGuardOutbound {
     tag: String,
     networks: Vec<String>,
     deps: Vec<String>,
-    awg_opts: AwgDialerOptions,
-    dialer: RwLock<Option<Arc<AwgStreamDialer>>>,
-    init_lock: AsyncMutex<()>,
+    endpoint_delegate: Arc<crate::endpoint::WireGuardEndpoint>,
 }
 
 impl LegacyWireGuardOutbound {
     pub fn from_options(
         tag: String,
         opts: &LegacyWireGuardOutboundOptions,
-        _ctx: &ProtocolContext,
+        ctx: &ProtocolContext,
     ) -> Result<Arc<Self>, String> {
         if opts.private_key.is_empty() {
             return Err("wireguard outbound: missing private_key".into());
@@ -2109,83 +2106,53 @@ impl LegacyWireGuardOutbound {
         let mut peers = Vec::new();
         if !opts.peers.is_empty() {
             for p in &opts.peers {
-                let ep = format!(
-                    "{}:{}",
-                    p.server,
-                    if p.server_port == 0 { 51820 } else { p.server_port }
-                );
-                peers.push(PeerConfig {
+                peers.push(sing_box_option::protocol::WireGuardPeer {
+                    address: p.server.clone(),
+                    port: if p.server_port == 0 { 51820 } else { p.server_port },
                     public_key: p.public_key.clone(),
-                    preshared_key: p.pre_shared_key.clone(),
-                    endpoint: ep,
-                    allowed_ips: if p.allowed_ips.is_empty() {
-                        vec!["0.0.0.0/0".into(), "::/0".into()]
-                    } else {
-                        p.allowed_ips.iter().map(ToString::to_string).collect()
-                    },
+                    pre_shared_key: p.pre_shared_key.clone(),
+                    allowed_ips: p.allowed_ips.clone(),
                     persistent_keepalive_interval: 25,
+                    reserved: p.reserved.clone(),
+                    ..Default::default()
                 });
             }
         } else {
-            let ep = format!(
-                "{}:{}",
-                opts.server.server,
-                if opts.server.server_port == 0 {
+            peers.push(sing_box_option::protocol::WireGuardPeer {
+                address: opts.server.server.clone(),
+                port: if opts.server.server_port == 0 {
                     51820
                 } else {
                     opts.server.server_port
-                }
-            );
-            peers.push(PeerConfig {
+                },
                 public_key: opts.peer_public_key.clone(),
-                preshared_key: opts.pre_shared_key.clone(),
-                endpoint: ep,
-                allowed_ips: vec!["0.0.0.0/0".into(), "::/0".into()],
+                pre_shared_key: opts.pre_shared_key.clone(),
                 persistent_keepalive_interval: 25,
+                reserved: opts.reserved.clone(),
+                ..Default::default()
             });
         }
-        let addr_strs: Vec<String> = if opts.local_address.is_empty() {
-            vec!["10.7.0.2/32".into()]
-        } else {
-            opts.local_address.iter().map(ToString::to_string).collect()
-        };
-        let dev_cfg = DeviceConfig {
+        let wg_ep_opts = sing_box_option::protocol::WireGuardEndpointOptions {
+            dialer: opts.dialer.clone(),
+            system: opts.system_interface,
+            name: opts.interface_name.clone(),
+            mtu: opts.mtu,
+            address: opts.local_address.clone(),
             private_key: opts.private_key.clone(),
-            address: addr_strs.clone(),
-            mtu: if opts.mtu == 0 { 1408 } else { opts.mtu as usize },
             peers,
+            workers: opts.workers,
+            on_demand: true,
             ..Default::default()
         };
-        let ipc = gen_ipc_string(&dev_cfg)?;
-        let prefixes = parse_ip_prefixes(&addr_strs).map_err(|e| e.to_string())?;
-        let awg_opts = AwgDialerOptions {
-            ipc,
-            prefixes,
-            mtu: dev_cfg.mtu as u32,
-            dns: Vec::new(),
-        };
+        let endpoint_delegate =
+            crate::endpoint::WireGuardEndpoint::from_options(tag.clone(), &wg_ep_opts, ctx)?;
 
         Ok(Arc::new(Self {
             tag,
             networks: default_networks(&opts.network),
             deps,
-            awg_opts,
-            dialer: RwLock::new(None),
-            init_lock: AsyncMutex::new(()),
+            endpoint_delegate,
         }))
-    }
-
-    async fn ensure_dialer(&self) -> io::Result<Arc<AwgStreamDialer>> {
-        if let Some(d) = self.dialer.read().clone() {
-            return Ok(d);
-        }
-        let _g = self.init_lock.lock().await;
-        if let Some(d) = self.dialer.read().clone() {
-            return Ok(d);
-        }
-        let created = Arc::new(AwgStreamDialer::new(self.awg_opts.clone()).await?);
-        *self.dialer.write() = Some(Arc::clone(&created));
-        Ok(created)
     }
 }
 
@@ -2196,27 +2163,24 @@ impl Dialer for LegacyWireGuardOutbound {
         cancel: &CancelToken,
         destination: &Socksaddr,
     ) -> io::Result<BoxStream> {
-        let d = self.ensure_dialer().await?;
-        d.dial_stream(cancel, destination).await
+        self.endpoint_delegate.dial_stream(cancel, destination).await
     }
     async fn listen_packet(
         &self,
         cancel: &CancelToken,
         destination: &Socksaddr,
     ) -> io::Result<ArcPacketConn> {
-        let d = self.ensure_dialer().await?;
-        d.listen_packet(cancel, destination).await
+        self.endpoint_delegate.listen_packet(cancel, destination).await
     }
 }
 
 #[async_trait]
 impl Lifecycle for LegacyWireGuardOutbound {
+    async fn start_stage(&self, stage: StartStage, cancel: &CancelToken) -> io::Result<()> {
+        self.endpoint_delegate.start_stage(stage, cancel).await
+    }
     async fn close(&self) -> io::Result<()> {
-        let taken = self.dialer.write().take();
-        if let Some(d) = taken {
-            d.close().await?;
-        }
-        Ok(())
+        self.endpoint_delegate.close().await
     }
 }
 
@@ -2234,6 +2198,12 @@ impl Outbound for LegacyWireGuardOutbound {
     fn dependencies(&self) -> &[String] {
         &self.deps
     }
+    fn status(&self) -> sing_box_common::adapter::ProxyStatus {
+        self.endpoint_delegate.status()
+    }
+    fn status_error(&self) -> Option<String> {
+        self.endpoint_delegate.status_error()
+    }
 }
 
 pub struct MasqueOutbound {
@@ -2249,14 +2219,15 @@ impl MasqueOutbound {
         opts: &MASQUEOutboundOptions,
         ctx: &ProtocolContext,
     ) -> Result<Arc<Self>, String> {
-        let deps = if opts.dialer.detour.is_empty() {
-            Vec::new()
-        } else {
-            vec![opts.dialer.detour.clone()]
-        };
-        let ep_opts = crate::endpoint::masque_outbound_to_client_endpoint(opts);
+        let mut deps = Vec::new();
+        if !opts.dialer.detour.is_empty() {
+            deps.push(opts.dialer.detour.clone());
+        }
+        if !opts.profile.detour.is_empty() && !deps.contains(&opts.profile.detour) {
+            deps.push(opts.profile.detour.clone());
+        }
         let endpoint_delegate =
-            crate::endpoint::MasqueClientEndpoint::from_options(tag.clone(), &ep_opts, ctx)?;
+            crate::endpoint::MasqueClientEndpoint::from_masque_outbound(tag.clone(), opts, ctx)?;
         Ok(Arc::new(Self {
             tag,
             networks: vec!["tcp".into(), "udp".into()],

@@ -10,7 +10,9 @@ use async_trait::async_trait;
 use ipnet::IpNet;
 use parking_lot::{Mutex, RwLock};
 use sing::{ArcPacketConn, BoxStream, CancelToken, Dialer, SocksHost, Socksaddr};
-use sing_box_option::badoption::{DomainStrategy, InterfaceType, NetworkStrategy};
+use sing_box_option::badoption::{
+    DomainResolveOptions, DomainStrategy, InterfaceType, NetworkStrategy,
+};
 
 /// Four-stage component startup lifecycle (`adapter.StartStage` parity).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -379,13 +381,89 @@ pub trait DnsTransport: Lifecycle {
 pub trait DnsTransportManager: Send + Sync + 'static {
     fn transport(&self, tag: &str) -> Option<Arc<dyn DnsTransport>>;
     fn default_transport(&self) -> Option<Arc<dyn DnsTransport>>;
+    fn direct_fallback_transport(&self) -> Option<Arc<dyn DnsTransport>> {
+        self.default_transport()
+    }
     fn transports(&self) -> Vec<Arc<dyn DnsTransport>>;
+}
+
+/// Persistent WARP / MASQUE registered-device cache (`adapter.CacheFile` WARP subset).
+pub trait WarpProfileStore: Send + Sync + 'static {
+    fn load_warp_profile(&self, unique_id: &str) -> Option<Vec<u8>>;
+    fn save_warp_profile(&self, unique_id: &str, payload: &[u8]) -> io::Result<()>;
+    fn load_masque_profile(&self, unique_id: &str) -> Option<Vec<u8>>;
+    fn save_masque_profile(&self, unique_id: &str, payload: &[u8]) -> io::Result<()>;
+}
+
+/// Default upstream interface snapshot reported by a host `NWPathMonitor` / `ConnectivityManager`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefaultInterfaceInfo {
+    pub name: String,
+    pub index: Option<u32>,
+    pub is_expensive: bool,
+    pub is_constrained: bool,
+}
+
+/// Safe runtime hooks into a mobile/extension host (`libbox::PlatformInterface` bridge).
+pub trait PlatformHooks: Send + Sync + 'static {
+    fn open_tun(
+        &self,
+        _options: &sing_box_option::protocol::TunInboundOptions,
+    ) -> io::Result<i32> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host OpenTun not configured",
+        ))
+    }
+
+    fn use_protect_socket(&self) -> bool {
+        false
+    }
+
+    fn protect_socket(&self, _fd: i32) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn under_network_extension(&self) -> bool {
+        false
+    }
+
+    fn default_interface(&self) -> Option<DefaultInterfaceInfo> {
+        None
+    }
+
+    fn find_process_info(
+        &self,
+        _network: &str,
+        _source: SocketAddr,
+        _destination: SocketAddr,
+    ) -> Option<ProcessInfo> {
+        None
+    }
+
+    fn read_wifi_state(&self) -> Option<(String, String)> {
+        None
+    }
+
+    fn clear_dns_cache(&self) {}
 }
 
 pub trait OutboundManager: Send + Sync + 'static {
     fn outbound(&self, tag: &str) -> Option<Arc<dyn Outbound>>;
     fn default_outbound(&self) -> Option<Arc<dyn Outbound>>;
     fn outbounds(&self) -> Vec<Arc<dyn Outbound>>;
+    fn platform_hooks(&self) -> Option<Arc<dyn PlatformHooks>> {
+        None
+    }
+    fn default_domain_resolver(&self) -> Option<DomainResolveOptions> {
+        None
+    }
+    fn default_interface_bind(&self) -> Option<DefaultInterfaceInfo> {
+        None
+    }
+    fn default_routing_mark(&self) -> u32 {
+        0
+    }
 }
 
 pub trait EndpointManager: Send + Sync + 'static {

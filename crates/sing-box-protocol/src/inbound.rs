@@ -318,6 +318,28 @@ fn ipnet_to_tun(net: ipnet::IpNet) -> Result<TunIpPrefix, io::Error> {
 #[async_trait]
 impl Lifecycle for TunInbound {
     async fn start_stage(&self, stage: StartStage, _cancel: &CancelToken) -> io::Result<()> {
+        if stage == StartStage::PostStart {
+            let tun_dev = self
+                .stack_slot
+                .lock()
+                .as_ref()
+                .map(|(tun, _)| Arc::clone(tun));
+            if let Some(tun) = tun_dev {
+                let if_name = tun.name().unwrap_or_default();
+                if let Err(e) = tun.start() {
+                    self.ctx.logger.error(format!(
+                        "inbound/tun[{}]: start TUN routes on {if_name} failed: {e}",
+                        self.tag
+                    ));
+                    return Err(io::Error::other(format!("start TUN routes: {e}")));
+                }
+                self.ctx.logger.info(format!(
+                    "inbound/tun[{}]: routes configured on {if_name} (auto_route={})",
+                    self.tag, self.opts.auto_route
+                ));
+            }
+            return Ok(());
+        }
         if stage != StartStage::Start {
             return Ok(());
         }
@@ -394,8 +416,21 @@ impl Lifecycle for TunInbound {
             }
         }
 
-        let tun_opts = TunOptions {
-            name: self.opts.interface_name.clone(),
+        let use_platform_tun = self
+            .ctx
+            .outbound_manager
+            .platform_hooks()
+            .is_some_and(|h| h.under_network_extension())
+            || cfg!(target_os = "ios")
+            || cfg!(target_os = "android");
+        let resolved_tun_name = if self.opts.interface_name.is_empty() && !use_platform_tun {
+            sing_tun::calculate_interface_name("")
+        } else {
+            self.opts.interface_name.clone()
+        };
+
+        let mut tun_opts = TunOptions {
+            name: resolved_tun_name,
             mtu: if self.opts.mtu == 0 {
                 9000
             } else {
@@ -426,13 +461,49 @@ impl Lifecycle for TunInbound {
                 .collect(),
             include_package: self.opts.include_package.to_vec(),
             exclude_package: self.opts.exclude_package.to_vec(),
+            interface_monitor: self.ctx.interface_monitor.clone(),
             ..TunOptions::default()
         };
 
-        let tun_dev: Arc<dyn Tun> = Arc::from(
-            new_tun(tun_opts.clone())
-                .map_err(|e| io::Error::other(format!("open TUN device: {e}")))?,
-        );
+        if let Some(hooks) = self.ctx.outbound_manager.platform_hooks() {
+            if hooks.under_network_extension()
+                || cfg!(target_os = "ios")
+                || cfg!(target_os = "android")
+            {
+                let mut host_opts = self.opts.clone();
+                if host_opts.mtu == 0 {
+                    host_opts.mtu = tun_opts.mtu;
+                }
+                let fd = hooks
+                    .open_tun(&host_opts)
+                    .map_err(|e| io::Error::other(format!("platform open_tun: {e}")))?;
+                tun_opts.file_descriptor = fd;
+                tun_opts.exp_external_configuration = true;
+            }
+        }
+
+        let tun_dev: Arc<dyn Tun> = Arc::from(new_tun(tun_opts.clone()).map_err(|e| {
+            self.ctx
+                .logger
+                .error(format!("inbound/tun[{}]: open TUN device failed: {e}", self.tag));
+            io::Error::other(format!("open TUN device: {e}"))
+        })?);
+        if tun_opts.name.is_empty() {
+            if let Ok(actual_name) = tun_dev.name() {
+                tun_opts.name = actual_name;
+            }
+        }
+        self.ctx.logger.info(format!(
+            "inbound/tun[{}]: opened {} (mtu={}, stack={})",
+            self.tag,
+            tun_opts.name,
+            tun_opts.mtu,
+            if self.opts.stack.is_empty() {
+                "mixed"
+            } else {
+                self.opts.stack.as_str()
+            }
+        ));
         let bridge = TokioHandlerBridge::new(
             tokio::runtime::Handle::current(),
             Arc::new(TunInboundBridge {

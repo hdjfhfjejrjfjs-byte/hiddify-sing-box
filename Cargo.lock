@@ -2607,6 +2607,7 @@ name = "hiddify-net"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.2.17",
+ "libc",
 ]
 
 [[package]]
@@ -5701,6 +5702,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hiddify-edgescan",
+ "hiddify-net",
  "hiddify-srs",
  "http",
  "http-body-util",
@@ -5722,6 +5724,7 @@ dependencies = [
  "sing-box-route",
  "sing-box-transport",
  "sing-quic",
+ "sing-tun",
  "sing-usbip",
  "tailscale",
  "thiserror 2.0.21",
@@ -5850,6 +5853,7 @@ dependencies = [
  "russh",
  "rustls",
  "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -5874,6 +5878,7 @@ dependencies = [
  "soar",
  "tailscale",
  "tokio",
+ "tokio-rustls",
  "url",
  "uuid",
  "vaydns",
@@ -5889,6 +5894,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "flate2",
+ "hiddify-net",
  "hiddify-sniff",
  "hiddify-srs",
  "http",
@@ -6308,7 +6314,7 @@ dependencies = [
 [[package]]
 name = "sing-tun"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#4861d1058c20850b558386206f21d62df00c3c5c"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6330,7 +6336,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-core"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#4861d1058c20850b558386206f21d62df00c3c5c"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
 dependencies = [
  "arc-swap",
  "bitflags 2.13.2",
@@ -6345,7 +6351,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-device"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#4861d1058c20850b558386206f21d62df00c3c5c"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -6362,7 +6368,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-flow"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#4861d1058c20850b558386206f21d62df00c3c5c"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
 dependencies = [
  "arc-swap",
  "bitflags 2.13.2",
@@ -6378,7 +6384,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-monitor"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#4861d1058c20850b558386206f21d62df00c3c5c"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
 dependencies = [
  "arc-swap",
  "libc",
@@ -6390,7 +6396,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-ping"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#4861d1058c20850b558386206f21d62df00c3c5c"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
 dependencies = [
  "bytes",
  "libc",
@@ -6404,7 +6410,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-proto"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#4861d1058c20850b558386206f21d62df00c3c5c"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
 dependencies = [
  "bitflags 2.13.2",
  "thiserror 2.0.21",
@@ -6413,7 +6419,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-redirect"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#4861d1058c20850b558386206f21d62df00c3c5c"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
 dependencies = [
  "bitflags 2.13.2",
  "futures-io",
@@ -6429,7 +6435,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-stack"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#4861d1058c20850b558386206f21d62df00c3c5c"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
 dependencies = [
  "arc-swap",
  "bitflags 2.13.2",

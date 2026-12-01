@@ -557,10 +557,26 @@ mod tests {
         async fn hijack_dns_packet(
             &self,
             _cancel: &CancelToken,
-            _payload: &[u8],
+            payload: &[u8],
             _ctx: &InboundContext,
         ) -> io::Result<Vec<u8>> {
-            Ok(Vec::new())
+            use sing_box_dns::wire::{DnsMessage, DnsRdata, DnsRecord, QTYPE_A};
+            let mut msg = DnsMessage::decode(payload)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            msg.is_response = true;
+            msg.recursion_available = true;
+            if let Some(q) = msg.questions.first().cloned() {
+                if q.qtype == QTYPE_A {
+                    msg.answers.push(DnsRecord {
+                        name: q.name,
+                        rtype: QTYPE_A,
+                        rclass: 1,
+                        ttl: 60,
+                        rdata: DnsRdata::A(std::net::Ipv4Addr::LOCALHOST),
+                    });
+                }
+            }
+            Ok(msg.encode())
         }
 
         fn rule_set(&self, _tag: &str) -> Option<Arc<dyn RuleSet>> {
@@ -589,6 +605,8 @@ mod tests {
             dns_router,
             router: Arc::new(DirectEchoRouter),
             monitoring,
+            interface_monitor: None,
+            warp_store: None,
             logger,
         };
         (ctx, reg)
@@ -919,6 +937,312 @@ mod tests {
         s.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"xray-lazy-fb");
 
+        socks_in_inst.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_warp_masque_h2_over_socks_tls_detour_with_fqdn_dns() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as B64;
+
+        let echo_addr = spawn_tcp_echo().await;
+        let (ctx, reg) = make_test_ctx();
+        let cancel = CancelToken::new();
+
+        // 1. Spawn a SOCKS5-over-TLS proxy server to exercise `SOCKSOutboundOptions.tls`!
+        let socks_plain_port = alloc_free_port();
+        let socks_in: InboundOption = serde_json::from_value(serde_json::json!({
+            "type": "socks",
+            "tag": "socks-plain",
+            "listen": "127.0.0.1",
+            "listen_port": socks_plain_port
+        }))
+        .unwrap();
+        let socks_in_inst = build_inbound(&socks_in, &ctx).unwrap();
+        socks_in_inst
+            .start_stage(StartStage::Start, &cancel)
+            .await
+            .unwrap();
+
+        let socks_tls_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let socks_tls_acceptor = {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![socks_tls_cert.cert.der().clone()],
+                    rustls_pki_types::PrivateKeyDer::Pkcs8(
+                        rustls_pki_types::PrivatePkcs8KeyDer::from(
+                            socks_tls_cert.key_pair.serialize_der(),
+                        ),
+                    ),
+                )
+                .unwrap();
+            tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg))
+        };
+        let socks_tls_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_tls_port = socks_tls_lis.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = socks_tls_lis.accept().await {
+                let acc = socks_tls_acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls_s) = acc.accept(tcp).await {
+                        if let Ok(mut upstream) =
+                            tokio::net::TcpStream::connect(("127.0.0.1", socks_plain_port)).await
+                        {
+                            let _ = tokio::io::copy_bidirectional(&mut tls_s, &mut upstream).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let socks_tls_out: OutboundOption = serde_json::from_value(serde_json::json!({
+            "type": "socks",
+            "tag": "socks-tls",
+            "server": "127.0.0.1",
+            "server_port": socks_tls_port,
+            "tls": {
+                "enabled": true,
+                "server_name": "localhost",
+                "insecure": true
+            }
+        }))
+        .unwrap();
+        let socks_tls_inst = build_outbound(&socks_tls_out, &ctx).unwrap();
+        reg.insert(Arc::clone(&socks_tls_inst));
+
+        // 2. Spawn a mock Cloudflare WARP MASQUE HTTP/2 edge verifying `cf-connect-proto: cf-connect-ip`
+        // and serving L3 IP packets + hijacked UDP DNS (`echo.warp.test` -> `127.0.0.1`)!
+        let edge_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let edge_spki_b64 = B64.encode(edge_kp.public_key_der());
+        let edge_cert = rcgen::CertificateParams::default()
+            .self_signed(&edge_kp)
+            .unwrap();
+        let edge_acceptor = {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![edge_cert.der().clone()],
+                    rustls_pki_types::PrivateKeyDer::Pkcs8(
+                        rustls_pki_types::PrivatePkcs8KeyDer::from(edge_kp.serialize_der()),
+                    ),
+                )
+                .unwrap();
+            srv_cfg.alpn_protocols = vec![b"h2".to_vec()];
+            tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg))
+        };
+
+        let edge_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_lis.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = edge_lis.accept().await {
+                let acc = edge_acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls_s) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let Ok((masque_conn, req)) = connect_ip::accept_h2(tls_s).await else {
+                        return;
+                    };
+                    assert_eq!(req.method(), http::Method::CONNECT);
+                    assert_eq!(req.uri().to_string(), "cloudflareaccess.com:443");
+                    assert_eq!(
+                        req.headers()
+                            .get("cf-connect-proto")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("cf-connect-ip")
+                    );
+
+                    // Bridge server-side `ConnectIpConn` into a `VirtualWire` + `sing_tun::Go` stack
+                    let wire = sing_tun::VirtualWire::pair(1280);
+                    let pfx = sing_tun::IpPrefix::new(
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::new(172, 16, 0, 1)),
+                        24,
+                    )
+                    .unwrap();
+                    let tun_opts = sing_tun::Options {
+                        inet4_address: vec![pfx],
+                        mtu: 1280,
+                        dns_mode: sing_tun::DNS_MODE_HIJACK.to_string(),
+                        ..Default::default()
+                    };
+                    struct EdgeHandler(SocketAddr);
+                    #[async_trait]
+                    impl sing_tun::sing_compat::AsyncTunHandler for EdgeHandler {
+                        fn judge_flow(
+                            &self,
+                            protocol: u8,
+                            _src: SocketAddr,
+                            dst: SocketAddr,
+                            _first_packet: &[u8],
+                        ) -> sing_tun::FlowVerdict {
+                            if protocol == 17 && dst.port() == 53 {
+                                sing_tun::FlowVerdict {
+                                    action: sing_tun::FlowAction::HijackDNS,
+                                    ..Default::default()
+                                }
+                            } else {
+                                sing_tun::FlowVerdict::default()
+                            }
+                        }
+                        async fn handle_tcp_connection(
+                            &self,
+                            _c: CancelToken,
+                            mut s: BoxStream,
+                            _src: Socksaddr,
+                            _dst: Socksaddr,
+                        ) -> io::Result<()> {
+                            let mut remote = tokio::net::TcpStream::connect(self.0).await?;
+                            let _ = tokio::io::copy_bidirectional(&mut s, &mut remote).await;
+                            Ok(())
+                        }
+                        async fn handle_udp_connection(
+                            &self,
+                            _c: CancelToken,
+                            conn: ArcPacketConn,
+                            _src: Socksaddr,
+                            _dst: Socksaddr,
+                        ) -> io::Result<()> {
+                            let mut pbuf = sing::PacketBuf::new_packet();
+                            if let Ok(peer) = conn.read_packet(&mut pbuf).await {
+                                let reply = sing::PacketBuf::from_slice_with_headroom(
+                                    conn.front_headroom(),
+                                    pbuf.as_slice(),
+                                    conn.rear_headroom(),
+                                );
+                                let _ = conn.write_packet(reply, &peer).await;
+                            }
+                            Ok(())
+                        }
+                        async fn handle_dns_packet(
+                            &self,
+                            payload: Vec<u8>,
+                            _src: Socksaddr,
+                            dst: Socksaddr,
+                            writer: Arc<dyn sing_tun::PacketWriter>,
+                        ) {
+                            use sing_box_dns::wire::{DnsMessage, DnsRdata, DnsRecord, QTYPE_A};
+                            if let Ok(mut msg) = DnsMessage::decode(&payload) {
+                                msg.is_response = true;
+                                msg.recursion_available = true;
+                                if let Some(q) = msg.questions.first().cloned() {
+                                    if q.qtype == QTYPE_A {
+                                        msg.answers.push(DnsRecord {
+                                            name: q.name,
+                                            rtype: QTYPE_A,
+                                            rclass: 1,
+                                            ttl: 60,
+                                            rdata: DnsRdata::A(std::net::Ipv4Addr::new(
+                                                198, 51, 100, 42,
+                                            )),
+                                        });
+                                    }
+                                }
+                                let ans = msg.encode();
+                                let tun_src = sing_tun::sing_compat::to_tun_socksaddr(&dst);
+                                let _ = writer.write_packet(&ans, &tun_src);
+                            }
+                        }
+                    }
+                    let mut st_opts =
+                        sing_tun::StackOptions::new(Arc::clone(&wire.a) as Arc<dyn sing_tun::Tun>, tun_opts);
+                    st_opts.handler = Some(sing_tun::sing_compat::TokioHandlerBridge::new(
+                        tokio::runtime::Handle::current(),
+                        Arc::new(EdgeHandler(echo_addr)),
+                    ));
+                    let stack = sing_tun::Go::new(st_opts).unwrap();
+                    sing_tun::Stack::start(stack.as_ref()).unwrap();
+
+                    let tun_tx = Arc::clone(&wire.b);
+                    let mc_tx = masque_conn.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            let pkt_res = std::future::poll_fn(|cx| {
+                                tun_tx.register_waker(cx.waker());
+                                match tun_tx.read_inbound_batch(1, 0, 0) {
+                                    Ok(mut pkts) if !pkts.is_empty() => {
+                                        std::task::Poll::Ready(Ok(pkts.remove(0).as_slice().to_vec()))
+                                    }
+                                    Ok(_) => std::task::Poll::Pending,
+                                    Err(e) => std::task::Poll::Ready(Err(e)),
+                                }
+                            })
+                            .await;
+                            let Ok(mut pkt) = pkt_res else { break };
+                            if mc_tx.write_packet(&mut pkt).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    let mut buf = vec![0u8; 65535];
+                    while let Ok(n) = masque_conn.read_packet(&mut buf, true).await {
+                        if n > 0 && wire.b.send_outbound_packets(&[&buf[..n]]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = sing_tun::Stack::close(stack.as_ref());
+                });
+            }
+        });
+
+        // 3. Build `WarpEndpoint` (`Extra Security` chain parity: `mode: "masque"`, `detour: "socks-tls"`)
+        let client_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let client_priv_b64 = B64.encode(client_kp.serialize_der());
+        let warp_ep_opt: EndpointOption = serde_json::from_value(serde_json::json!({
+            "type": "warp",
+            "tag": "Extra Security · WARP · MASQUE §hide§",
+            "mode": "masque",
+            "detour": "socks-tls",
+            "server": "127.0.0.1",
+            "server_port": edge_addr.port(),
+            "mtu": 1280,
+            "masque": {
+                "enabled": true,
+                "vhttp": "h2",
+                "device": {
+                    "private_key": client_priv_b64,
+                    "endpoint_public_key": edge_spki_b64,
+                    "ipv4": "172.16.0.2",
+                    "endpoint_h2_v4": format!("127.0.0.1:{}", edge_addr.port())
+                }
+            }
+        }))
+        .unwrap();
+        let warp_ep = build_endpoint(&warp_ep_opt, &ctx).unwrap();
+
+        // 4. Dial an UNRESOLVED FQDN (`echo.warp.test:<port>`) over BOTH TCP and UDP through `WarpEndpoint`!
+        let fqdn_dst = Socksaddr::from_host_port("echo.warp.test", echo_addr.port());
+        let mut stream = warp_ep.dial_stream(&cancel, &fqdn_dst).await.unwrap();
+        stream.write_all(b"warp-masque-h2-fqdn-ok!").await.unwrap();
+        let mut echoed = [0u8; 23];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"warp-masque-h2-fqdn-ok!");
+
+        let pkt_conn = warp_ep.listen_packet(&cancel, &fqdn_dst).await.unwrap();
+        pkt_conn
+            .write_packet(
+                sing::PacketBuf::from_slice_with_headroom(
+                    pkt_conn.front_headroom(),
+                    b"warp-udp-fqdn-ok!",
+                    pkt_conn.rear_headroom(),
+                ),
+                &fqdn_dst,
+            )
+            .await
+            .unwrap();
+        let mut udp_rx = sing::PacketBuf::new_packet();
+        let _peer = pkt_conn.read_packet(&mut udp_rx).await.unwrap();
+        assert_eq!(udp_rx.as_slice(), b"warp-udp-fqdn-ok!");
+        pkt_conn.close().await.unwrap();
+
+        warp_ep.close().await.unwrap();
         socks_in_inst.close().await.unwrap();
     }
 }

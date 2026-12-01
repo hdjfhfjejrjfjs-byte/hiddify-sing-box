@@ -23,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::platform::{OverrideOptions, PlatformInterface, default_platform_interface};
+use crate::platform::{OverrideOptions, PlatformHooksBridge, PlatformInterface, default_platform_interface};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
@@ -87,6 +87,8 @@ pub struct StartedService {
     lifecycle_lock: AsyncMutex<()>,
     instance: RwLock<Option<Arc<DaemonInstance>>>,
     platform: Arc<dyn PlatformInterface>,
+    hooks_bridge: Arc<PlatformHooksBridge>,
+    has_custom_platform: bool,
     oom_killer_enabled: bool,
     oom_memory_limit: u64,
     paused: AtomicBool,
@@ -99,10 +101,15 @@ impl StartedService {
         oom_killer_enabled: bool,
         oom_memory_limit: u64,
     ) -> Arc<Self> {
+        let has_custom_platform = platform.is_some();
+        let plat = platform.unwrap_or_else(default_platform_interface);
+        let hooks_bridge = PlatformHooksBridge::new(Arc::clone(&plat));
         Arc::new(Self {
             lifecycle_lock: AsyncMutex::new(()),
             instance: RwLock::new(None),
-            platform: platform.unwrap_or_else(default_platform_interface),
+            platform: plat,
+            hooks_bridge,
+            has_custom_platform,
             oom_killer_enabled,
             oom_memory_limit,
             paused: AtomicBool::new(false),
@@ -187,8 +194,20 @@ impl StartedService {
             let _ = current.box_instance.close().await;
         }
 
-        let new_box = Arc::new(SingBox::new(options)?);
-        new_box.start().await?;
+        let hooks_opt = if self.has_custom_platform {
+            let _ = self.hooks_bridge.start_monitor();
+            Some(Arc::clone(&self.hooks_bridge)
+                as Arc<dyn sing_box_common::adapter::PlatformHooks>)
+        } else {
+            None
+        };
+        let new_box = Arc::new(SingBox::new_with_platform(options, hooks_opt)?);
+        if let Err(err) = new_box.start().await {
+            if self.has_custom_platform {
+                self.hooks_bridge.stop_monitor();
+            }
+            return Err(err);
+        }
         *self.instance.write() = Some(Arc::new(DaemonInstance {
             box_instance: new_box,
             override_options: ov,
@@ -223,6 +242,9 @@ impl StartedService {
     pub async fn close_service(&self) -> Result<(), String> {
         let _guard = self.lifecycle_lock.lock().await;
         let taken = self.instance.write().take();
+        if self.has_custom_platform {
+            self.hooks_bridge.stop_monitor();
+        }
         if let Some(inst) = taken {
             inst.box_instance.close().await?;
         }
@@ -235,9 +257,15 @@ impl StartedService {
         };
         let cm = inst.box_instance.router().connection_manager();
         let active = cm.active_count();
+        let real_mem = hiddify_net::sys_metrics::process_memory_bytes();
+        let memory_bytes = if real_mem > 0 {
+            real_mem
+        } else {
+            (active as u64) * 32768 + (8 * 1024 * 1024)
+        };
         StatusSnapshot {
             running: true,
-            memory_bytes: (active as u64) * 32768 + (8 * 1024 * 1024),
+            memory_bytes,
             active_connections: active,
             connections_in: active,
             connections_out: active,

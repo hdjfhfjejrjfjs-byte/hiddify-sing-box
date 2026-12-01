@@ -19,13 +19,14 @@ use parking_lot::RwLock;
 use sing::ntp::TimeService;
 use sing::{CancelToken, Dialer, Logger as SingLogger, Socksaddr};
 use sing_box_common::adapter::{
-    BoxService, Endpoint, EndpointManager, Inbound, Lifecycle, Outbound, OutboundManager, Router,
-    StartStage,
+    BoxService, DefaultInterfaceInfo, Endpoint, EndpointManager, Inbound, Lifecycle, Outbound,
+    OutboundManager, PlatformHooks, Router, StartStage,
 };
-use sing_box_common::log::ObservableLogFactory;
+use sing_box_common::log::{ContextLogger, ObservableLogFactory};
 use sing_box_common::monitoring::MonitoringHub;
 use sing_box_dns::DnsRouter;
 use sing_box_option::Options;
+use sing_box_option::badoption::DomainResolveOptions;
 use sing_box_option::constant::{
     TYPE_BALANCER, TYPE_BLOCK, TYPE_BRIDGE, TYPE_DIRECT, TYPE_DNS, TYPE_FALLBACK,
     TYPE_HINVALID_CONFIG, TYPE_SELECTOR, TYPE_URLTEST,
@@ -94,6 +95,23 @@ fn dns_server_detours(dns: &DNSOptions) -> Vec<String> {
     out
 }
 
+struct TunMonitorLogger(ContextLogger);
+
+impl sing_tun::Logger for TunMonitorLogger {
+    fn debug(&self, msg: &str) {
+        self.0.debug(msg);
+    }
+    fn info(&self, msg: &str) {
+        self.0.info(msg);
+    }
+    fn warn(&self, msg: &str) {
+        self.0.warn(msg);
+    }
+    fn error(&self, msg: &str) {
+        self.0.error(msg);
+    }
+}
+
 #[derive(Default)]
 struct RegistryInner {
     outbound_order: Vec<String>,
@@ -103,6 +121,12 @@ struct RegistryInner {
     lazy_endpoints: HashMap<String, Arc<HLazyEndpoint>>,
     default_tag: String,
     fallback_direct: Option<Arc<dyn Outbound>>,
+    platform_hooks: Option<Arc<dyn PlatformHooks>>,
+    default_domain_resolver: Option<DomainResolveOptions>,
+    default_interface: String,
+    default_mark: u32,
+    auto_detect_interface: bool,
+    interface_monitor: Option<Arc<dyn sing_tun::DefaultInterfaceMonitor>>,
 }
 
 /// Thread-safe runtime registry implementing both `OutboundManager` and `EndpointManager`,
@@ -115,12 +139,35 @@ pub type RemovedRegistryEntry = (Option<Arc<dyn Outbound>>, Option<Arc<dyn Endpo
 
 impl RuntimeRegistry {
     pub fn new(default_tag: String) -> Arc<Self> {
+        Self::new_with_platform(default_tag, None)
+    }
+
+    pub fn new_with_platform(
+        default_tag: String,
+        platform_hooks: Option<Arc<dyn PlatformHooks>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner: RwLock::new(RegistryInner {
                 default_tag,
+                platform_hooks,
                 ..Default::default()
             }),
         })
+    }
+
+    pub fn set_route_defaults(
+        &self,
+        route_opts: &sing_box_option::route::RouteOptions,
+        interface_monitor: Option<Arc<dyn sing_tun::DefaultInterfaceMonitor>>,
+    ) {
+        let mut g = self.inner.write();
+        g.default_domain_resolver = route_opts.default_domain_resolver.clone();
+        g.default_interface = route_opts.default_interface.clone();
+        g.default_mark = route_opts.default_mark.0;
+        g.auto_detect_interface = route_opts.auto_detect_interface;
+        if interface_monitor.is_some() {
+            g.interface_monitor = interface_monitor;
+        }
     }
 
     pub fn set_fallback_direct(&self, direct: Arc<dyn Outbound>) {
@@ -246,6 +293,43 @@ impl OutboundManager for RuntimeRegistry {
         }
         list
     }
+
+    fn platform_hooks(&self) -> Option<Arc<dyn PlatformHooks>> {
+        self.inner.read().platform_hooks.clone()
+    }
+
+    fn default_domain_resolver(&self) -> Option<DomainResolveOptions> {
+        self.inner.read().default_domain_resolver.clone()
+    }
+
+    fn default_interface_bind(&self) -> Option<DefaultInterfaceInfo> {
+        let g = self.inner.read();
+        if !g.default_interface.is_empty() {
+            return Some(DefaultInterfaceInfo {
+                name: g.default_interface.clone(),
+                index: None,
+                is_expensive: false,
+                is_constrained: false,
+            });
+        }
+        if g.auto_detect_interface {
+            if let Some(ref mon) = g.interface_monitor {
+                if let Some(iface) = mon.default_interface() {
+                    return Some(DefaultInterfaceInfo {
+                        name: iface.name,
+                        index: (iface.index > 0).then_some(iface.index as u32),
+                        is_expensive: false,
+                        is_constrained: false,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn default_routing_mark(&self) -> u32 {
+        self.inner.read().default_mark
+    }
 }
 
 impl EndpointManager for RuntimeRegistry {
@@ -280,6 +364,8 @@ pub struct Box {
     clash_api: Option<Arc<ClashApiServer>>,
     v2ray_api: Option<Arc<V2RayApiServer>>,
     ntp_service: Option<Arc<TimeService>>,
+    network_monitor: Option<Arc<dyn sing_tun::NetworkUpdateMonitor>>,
+    interface_monitor: Option<Arc<dyn sing_tun::DefaultInterfaceMonitor>>,
     inbounds: RwLock<Vec<ActiveInboundEntry>>,
     services: RwLock<Vec<Arc<dyn BoxService>>>,
     protocol_ctx: ProtocolContext,
@@ -291,7 +377,16 @@ pub struct Box {
 
 impl Box {
     /// Constructs a full `Box` instance from `Options` without opening network listeners yet.
-    pub fn new(mut options: Options) -> Result<Self, String> {
+    pub fn new(options: Options) -> Result<Self, String> {
+        Self::new_with_platform(options, None)
+    }
+
+    /// Constructs a full `Box` instance wired to optional host `PlatformHooks` (Android VpnService /
+    /// Apple NetworkExtension TUN fd, socket protection, default upstream interface, and process owner).
+    pub fn new_with_platform(
+        mut options: Options,
+        platform_hooks: Option<Arc<dyn PlatformHooks>>,
+    ) -> Result<Self, String> {
         // Normalize legacy `tls_fragment` fields across all outbounds
         for ob in &mut options.outbounds {
             ob.migrate_tls_fragment();
@@ -329,7 +424,47 @@ impl Box {
         let route_opts = options.route.clone().unwrap_or_default();
         let dns_opts = options.dns.clone().unwrap_or_default();
 
-        let registry = RuntimeRegistry::new(route_opts.final_outbound.clone());
+        let use_native_interface_monitor = route_opts.auto_detect_interface
+            && platform_hooks
+                .as_ref()
+                .is_none_or(|h| !h.under_network_extension() && !h.use_protect_socket());
+        let (network_monitor, interface_monitor) = if use_native_interface_monitor {
+            let mon_logger: Arc<dyn sing_tun::Logger> =
+                Arc::new(TunMonitorLogger(log_factory.logger("interface-monitor")));
+            match sing_tun::new_network_update_monitor(Arc::clone(&mon_logger)) {
+                Ok(net_mon) => match sing_tun::new_default_interface_monitor(
+                    Arc::clone(&net_mon),
+                    mon_logger,
+                    sing_tun::DefaultInterfaceMonitorOptions {
+                        override_android_vpn: route_opts.override_android_vpn,
+                        under_network_extension: false,
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(def_mon) => (Some(net_mon), Some(def_mon)),
+                    Err(e) => {
+                        log_factory
+                            .logger("router")
+                            .warn(format!("init default interface monitor failed: {e}"));
+                        (None, None)
+                    }
+                },
+                Err(e) => {
+                    log_factory
+                        .logger("router")
+                        .warn(format!("init network update monitor failed: {e}"));
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        let registry = RuntimeRegistry::new_with_platform(
+            route_opts.final_outbound.clone(),
+            platform_hooks,
+        );
+        registry.set_route_defaults(&route_opts, interface_monitor.clone());
         let ob_mgr: Arc<dyn OutboundManager> = Arc::clone(&registry) as Arc<dyn OutboundManager>;
         let ep_mgr: Arc<dyn EndpointManager> = Arc::clone(&registry) as Arc<dyn EndpointManager>;
 
@@ -355,6 +490,10 @@ impl Box {
             dns_router: Arc::clone(&dns_router),
             router: Arc::clone(&router) as Arc<dyn Router>,
             monitoring: Arc::clone(&monitoring),
+            interface_monitor: interface_monitor.clone(),
+            warp_store: cache_file
+                .as_ref()
+                .map(|c| Arc::clone(c) as Arc<dyn sing_box_common::adapter::WarpProfileStore>),
             logger: log_factory.logger("protocol"),
         };
 
@@ -496,6 +635,8 @@ impl Box {
             clash_api,
             v2ray_api,
             ntp_service,
+            network_monitor,
+            interface_monitor,
             inbounds: RwLock::new(active_inbounds),
             services: RwLock::new(active_services),
             protocol_ctx,
@@ -550,10 +691,28 @@ impl Box {
         if self.pre_started.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        self.start_interface_monitors();
         for stage in [StartStage::Initialize, StartStage::Start] {
             self.run_stage_core(stage).await?;
         }
         Ok(())
+    }
+
+    fn start_interface_monitors(&self) {
+        if let Some(ref net_mon) = self.network_monitor {
+            if let Err(e) = net_mon.start() {
+                self.log_factory
+                    .logger("router")
+                    .warn(format!("start network update monitor: {e}"));
+            }
+        }
+        if let Some(ref def_mon) = self.interface_monitor {
+            if let Err(e) = def_mon.start() {
+                self.log_factory
+                    .logger("router")
+                    .warn(format!("start default interface monitor: {e}"));
+            }
+        }
     }
 
     /// Runs full 4-stage startup across endpoints, outbounds, router, services, APIs, NTP, and inbounds.
@@ -562,6 +721,7 @@ impl Box {
             return Ok(());
         }
         if !self.pre_started.swap(true, Ordering::AcqRel) {
+            self.start_interface_monitors();
             for stage in [StartStage::Initialize, StartStage::Start] {
                 self.run_stage_core(stage).await?;
             }
@@ -705,8 +865,18 @@ impl Box {
 
         let _ = self.router.close().await;
 
+        if let Some(ref def_mon) = self.interface_monitor {
+            let _ = def_mon.close();
+        }
+        if let Some(ref net_mon) = self.network_monitor {
+            let _ = net_mon.close();
+        }
+
         for ob in self.registry.outbounds() {
             let _ = ob.close().await;
+        }
+        if let Some(ref cf) = self.cache_file {
+            cf.close();
         }
         Ok(())
     }
@@ -825,6 +995,7 @@ impl Box {
 
         // 4. Reload DNS router and Route rules / `final` tags
         let new_route = new_options.route.clone().unwrap_or_default();
+        self.registry.set_route_defaults(&new_route, None);
         if plan.result.route_final {
             self.registry
                 .set_default_tag(new_route.final_outbound.clone());
