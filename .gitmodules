@@ -1,49 +1,116 @@
-[submodule "replace/tailscale"]
-	path = replace/tailscale
-	url = https://github.com/hiddify/tailscale.git
-[submodule "replace/psiphon-quic-go"]
-	path = replace/psiphon-quic-go
-	url = https://github.com/hiddify/psiphon-quic-go.git
-[submodule "replace/psiphon-tls"]
-	path = replace/psiphon-tls
-	url = https://github.com/hiddify/psiphon-tls.git
-[submodule "replace/wireguard-go"]
-	path = replace/wireguard-go
-	url = https://github.com/hdjfhfjejrjfjs-byte/wireguard-go.git
-	branch = v5
-[submodule "replace/sing-vmess"]
-	path = replace/sing-vmess
-	url = https://github.com/hdjfhfjejrjfjs-byte/sing-vmess.git
-	branch = dev
-[submodule "replace/sing-tun"]
-	path = replace/sing-tun
-	url = https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git
-	branch = dev
-[submodule "replace/gvisor"]
-	path = replace/gvisor
-	url = https://github.com/hiddify/gvisor.git
-	branch = go
-[submodule "replace/amneziawg-go"]
-	path = replace/amneziawg-go
-	url = https://github.com/hdjfhfjejrjfjs-byte/amneziawg-go.git
-	branch = v5
-[submodule "replace/sing-mux"]
-	path = replace/sing-mux
-	url = https://github.com/hiddify/sing-mux.git
-	branch = v5
-[submodule "replace/MasterDnsVPN"]
-	path = replace/MasterDnsVPN
-	url = https://github.com/hdjfhfjejrjfjs-byte/MasterDnsVPN.git
-	branch = hiddify
-[submodule "replace/soar"]
-	path = replace/soar
-	url = https://github.com/hdjfhfjejrjfjs-byte/soar.git
-	branch = hiddify
 [submodule "replace/sing"]
 	path = replace/sing
 	url = https://github.com/hdjfhfjejrjfjs-byte/sing.git
 	branch = v5
+[submodule "replace/sing-tun"]
+	path = replace/sing-tun
+	url = https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git
+	branch = dev
 [submodule "replace/sing-openvpn"]
 	path = replace/sing-openvpn
 	url = https://github.com/hdjfhfjejrjfjs-byte/sing-openvpn.git
 	branch = main
+[submodule "replace/sing-vmess"]
+	path = replace/sing-vmess
+	url = https://github.com/hdjfhfjejrjfjs-byte/sing-vmess.git
+	branch = dev
+[submodule "replace/wireguard-go"]
+	path = replace/wireguard-go
+	url = https://github.com/hdjfhfjejrjfjs-byte/wireguard-go.git
+	branch = v5
+[submodule "replace/amneziawg-go"]
+	path = replace/amneziawg-go
+	url = https://github.com/hdjfhfjejrjfjs-byte/amneziawg-go.git
+	branch = v5
+[submodule "replace/soar"]
+	path = replace/soar
+	url = https://github.com/hdjfhfjejrjfjs-byte/soar.git
+	branch = hiddify
+[submodule "replace/MasterDnsVPN"]
+	path = replace/MasterDnsVPN
+	url = https://github.com/hdjfhfjejrjfjs-byte/MasterDnsVPN.git
+	branch = hiddify
+[submodule "replace/sing-mux"]
+	path = replace/sing-mux
+	url = https://github.com/hdjfhfjejrjfjs-byte/sing-mux.git
+	branch = v5
+[submodule "replace/sing-shadowsocks"]
+	path = replace/sing-shadowsocks
+	url = https://github.com/hdjfhfjejrjfjs-byte/sing-shadowsocks.git
+	branch = dev
+[submodule "replace/sing-quic"]
+	path = replace/sing-quic
+	url = https://github.com/hdjfhfjejrjfjs-byte/sing-quic.git
+	branch = dev
+[submodule "replace/sing-anytls"]
+	path = replace/sing-anytls
+	url = https://github.com/hdjfhfjejrjfjs-byte/sing-anytls.git
+	branch = main
+[submodule "replace/sing-shadowtls"]
+	path = replace/sing-shadowtls
+	url = https://github.com/hdjfhfjejrjfjs-byte/sing-shadowtls.git
+	branch = dev
+[submodule "replace/sing-snell"]
+	path = replace/sing-snell
+	url = https://github.com/hdjfhfjejrjfjs-byte/sing-snell.git
+	branch = main
+[submodule "replace/sing-cloudflared"]
+	path = replace/sing-cloudflared
+	url = https://github.com/hdjfhfjejrjfjs-byte/sing-cloudflared.git
+	branch = main
+[submodule "replace/sing-openconnect"]
+	path = replace/sing-openconnect
+	url = https://github.com/hdjfhfjejrjfjs-byte/sing-openconnect.git
+	branch = dev
+[submodule "replace/mirage"]
+	path = replace/mirage
+	url = https://github.com/hdjfhfjejrjfjs-byte/mirage.git
+	branch = hiddify
+[submodule "replace/connect-ip-go"]
+	path = replace/connect-ip-go
+	url = https://github.com/hdjfhfjejrjfjs-byte/connect-ip-go.git
+	branch = master
+[submodule "replace/dnscrypt"]
+	path = replace/dnscrypt
+	url = https://github.com/hdjfhfjejrjfjs-byte/dnscrypt.git
+	branch = hiddify
+[submodule "replace/sing-trusttunnel"]
+	path = replace/sing-trusttunnel
+	url = https://github.com/hdjfhfjejrjfjs-byte/sing-trusttunnel.git
+	branch = dev
+[submodule "replace/GooseRelayVPN"]
+	path = replace/GooseRelayVPN
+	url = https://github.com/hdjfhfjejrjfjs-byte/GooseRelayVPN.git
+	branch = main
+[submodule "replace/vaydns"]
+	path = replace/vaydns
+	url = https://github.com/hdjfhfjejrjfjs-byte/vaydns.git
+	branch = multidns
+[submodule "replace/hmrd_multi_resolver_dns"]
+	path = replace/hmrd_multi_resolver_dns
+	url = https://github.com/hdjfhfjejrjfjs-byte/hmrd_multi_resolver_dns.git
+	branch = main
+[submodule "replace/sing-usbip"]
+	path = replace/sing-usbip
+	url = https://github.com/hdjfhfjejrjfjs-byte/sing-usbip.git
+	branch = main
+[submodule "replace/mieru"]
+	path = replace/mieru
+	url = https://github.com/hdjfhfjejrjfjs-byte/mieru.git
+	branch = main
+[submodule "replace/bine"]
+	path = replace/bine
+	url = https://github.com/hdjfhfjejrjfjs-byte/bine.git
+	branch = master
+[submodule "replace/headless-client"]
+	path = replace/headless-client
+	url = https://github.com/hdjfhfjejrjfjs-byte/headless-client.git
+	branch = main
+[submodule "replace/tailscale"]
+	path = replace/tailscale
+	url = https://github.com/hdjfhfjejrjfjs-byte/tailscale.git
+	branch = dev
+[submodule "replace/psiphon-tunnel-core"]
+	path = replace/psiphon-tunnel-core
+	url = https://github.com/hdjfhfjejrjfjs-byte/psiphon-tunnel-core.git
+	branch = shirokhorshid
