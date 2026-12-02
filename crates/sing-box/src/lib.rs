@@ -530,9 +530,12 @@ impl Box {
             registry.insert_outbound(tag, ob);
         }
 
-        // Pin (`HoldEndpoint`) any lazy endpoint referenced by a DNS server's `detour`
+        // Pin (`HoldEndpoint`) any lazy endpoint referenced by a DNS server's `detour` or `route.final`
         for detour_tag in dns_server_detours(&dns_opts) {
             registry.hold_lazy_endpoint(&detour_tag);
+        }
+        if !route_opts.final_outbound.is_empty() {
+            registry.hold_lazy_endpoint(&route_opts.final_outbound);
         }
 
         // Restore persisted Clash mode & SelectorOutbound choices from `CacheFile`
@@ -960,7 +963,12 @@ impl Box {
 
         // 3. Recreate dirty & newly created outbounds/endpoints in topological dependency order
         let new_dns = new_options.dns.clone().unwrap_or_default();
-        let held_detours = dns_server_detours(&new_dns);
+        let mut held_detours = dns_server_detours(&new_dns);
+        if let Some(ref r) = new_options.route {
+            if !r.final_outbound.is_empty() && !held_detours.contains(&r.final_outbound) {
+                held_detours.push(r.final_outbound.clone());
+            }
+        }
 
         for tag in &plan.outbounds.order {
             if let Some(ep_opt) = new_ep_map.get(tag) {
@@ -976,6 +984,7 @@ impl Box {
                         .map_err(|e| format!("hot-reload endpoint[{tag}] {stage}: {e}"))?;
                 }
                 let prev = self.registry.insert_endpoint(tag.clone(), ep, lazy_handle);
+                self.monitoring.mark_replaced_from_cache(tag);
                 if let Some(old_ep) = prev {
                     let _ = old_ep.close().await;
                 }
@@ -987,6 +996,7 @@ impl Box {
                         .map_err(|e| format!("hot-reload outbound[{tag}] {stage}: {e}"))?;
                 }
                 let prev = self.registry.insert_outbound(tag.clone(), ob);
+                self.monitoring.mark_replaced_from_cache(tag);
                 if let Some(old_ob) = prev {
                     let _ = old_ob.close().await;
                 }
@@ -1004,14 +1014,23 @@ impl Box {
             let ob_mgr: Arc<dyn OutboundManager> =
                 Arc::clone(&self.registry) as Arc<dyn OutboundManager>;
             self.dns_router.hot_reload(&new_dns, Some(ob_mgr))?;
+            self.dns_router.clear_cache();
         }
         if plan.result.route_rules || plan.result.route_final {
             self.router.hot_reload(&new_route)?;
+        }
+        if plan.result.route_final
+            || plan.result.route_rules
+            || !plan.result.outbounds.removed.is_empty()
+            || !plan.result.outbounds.replaced.is_empty()
+        {
+            self.router.connection_manager().close_all_connections();
         }
 
         // 5. Remove deleted outbounds/endpoints after route & DNS switch away from them
         for removed_tag in &plan.result.outbounds.removed {
             let (old_ob, old_ep) = self.registry.remove_any(removed_tag);
+            self.monitoring.remove_history(removed_tag);
             if let Some(ob) = old_ob {
                 let _ = ob.close().await;
             }
@@ -1082,6 +1101,7 @@ impl Box {
         }
 
         *self.running_options.write() = new_options;
+        self.monitoring.signal_change("");
         self.log_factory.logger("box").info(format!(
             "hot-reload complete: outbounds({}), dns({}), inbounds({})",
             plan.result.outbounds.summary(),

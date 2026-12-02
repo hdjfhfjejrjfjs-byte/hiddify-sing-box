@@ -33,7 +33,10 @@ use mieru::{
     TransportProtocol as MieruTransportProtocol,
 };
 use parking_lot::{Mutex, RwLock};
-use psiphon_tunnel_core::{Config as PsiphonConfig, Controller as PsiphonController};
+use psiphon_tunnel_core::{
+    CHAINED_PROTOCOLS, Config as PsiphonConfig, Controller as PsiphonController,
+    FIRST_HOP_PROTOCOLS, open_data_store,
+};
 use rand::RngCore;
 use russh::keys::decode_secret_key;
 use serde_json::{Map, Value};
@@ -717,13 +720,96 @@ impl Outbound for MieruOutbound {
 // 4. PsiphonOutbound (`psiphon-tunnel-core`)
 // ============================================================================
 
+const PSIPHON_HIDDIFY_CONFIG_NAME: &str = "hiddify";
+const PSIPHON_DEFAULT_PROPAGATION_CHANNEL_ID: &str = "FFFFFFFFFFFFFFFF";
+const PSIPHON_DEFAULT_SPONSOR_ID: &str = "FFFFFFFFFFFFFFFF";
+const PSIPHON_DEFAULT_NETWORK_ID: &str = "test";
+const PSIPHON_DEFAULT_REMOTE_SERVER_LIST_URL: &str =
+    "https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed";
+const PSIPHON_DEFAULT_REMOTE_SERVER_LIST_FILENAME: &str = "remote_server_list";
+const PSIPHON_DEFAULT_SIGNATURE_PUBLIC_KEY: &str = "MIICIDANBgkqhkiG9w0BAQEFAAOCAg0AMIICCAKCAgEAt7Ls+/39r+T6zNW7GiVpJfzq/xvL9SBH5rIFnk0RXYEYavax3WS6HOD35eTAqn8AniOwiH+DOkvgSKF2caqk/y1dfq47Pdymtwzp9ikpB1C5OfAysXzBiwVJlCdajBKvBZDerV1cMvRzCKvKwRmvDmHgphQQ7WfXIGbRbmmk6opMBh3roE42KcotLFtqp0RRwLtcBRNtCdsrVsjiI1Lqz/lH+T61sGjSjQ3CHMuZYSQJZo/KrvzgQXpkaCTdbObxHqb6/+i1qaVOfEsvjoiyzTxJADvSytVtcTjijhPEV6XskJVHE1Zgl+7rATr/pDQkw6DPCNBS1+Y6fy7GstZALQXwEDN/qhQI9kWkHijT8ns+i1vGg00Mk/6J75arLhqcodWsdeG/M/moWgqQAnlZAGVtJI1OgeF5fsPpXu4kctOfuZlGjVZXQNW34aOzm8r8S0eVZitPlbhcPiR4gT/aSMz/wd8lZlzZYsje/Jr8u/YtlwjjreZrGRmG8KMOzukV3lLmMppXFMvl4bxv6YFEmIuTsOhbLTwFgh7KYNjodLj/LsqRVfwz31PgWQFTEPICV7GCvgVlPRxnofqKSjgTWI4mxDhBpVcATvaoBl1L/6WLbFvBsoAUBItWwctO2xalKxF5szhGm8lccoc5MZr8kfE0uxMgsxz4er68iCID+rsCAQM=";
+const PSIPHON_DEFAULT_DATA_DIRECTORY: &str = "data/psiphon";
+const PSIPHON_DEFAULT_ESTABLISH_TIMEOUT_SECS: i64 = 180;
+
+fn psiphon_default_client_platform() -> &'static str {
+    if cfg!(target_os = "android") {
+        "Android_hiddify"
+    } else if cfg!(target_os = "ios") {
+        "iOS_hiddify"
+    } else if cfg!(target_os = "macos") {
+        "macOS_hiddify"
+    } else if cfg!(target_os = "windows") {
+        "Windows_hiddify"
+    } else {
+        "Linux_hiddify"
+    }
+}
+
+fn psiphon_instance_directory(tag: &str) -> String {
+    let sanitized: String = tag
+        .bytes()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.') {
+                c as char
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        "default".to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn resolve_psiphon_config_bytes(raw_value: &str) -> Result<(Vec<u8>, bool), String> {
+    let mut value = raw_value.trim();
+    let mut used_fallback_hiddify = false;
+    if value == PSIPHON_HIDDIFY_CONFIG_NAME {
+        match option_env!("HIDDIFY_PSIPHON_CONFIG") {
+            Some(embedded) if !embedded.trim().is_empty() => value = embedded.trim(),
+            _ => {
+                used_fallback_hiddify = true;
+                value = "";
+            }
+        }
+    }
+    if value.is_empty() || value == "{}" {
+        return Ok((b"{}".to_vec(), used_fallback_hiddify));
+    }
+    if value.starts_with('{') {
+        return Ok((value.as_bytes().to_vec(), false));
+    }
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{
+        STANDARD as B64_STD, STANDARD_NO_PAD as B64_STD_RAW, URL_SAFE as B64_URL,
+        URL_SAFE_NO_PAD as B64_URL_RAW,
+    };
+    let no_pad = value.trim_end_matches('=');
+    for dec in [
+        B64_STD.decode(value),
+        B64_STD_RAW.decode(no_pad),
+        B64_URL.decode(value),
+        B64_URL_RAW.decode(no_pad),
+    ] {
+        if let Ok(bytes) = dec {
+            return Ok((bytes, false));
+        }
+    }
+    Err("invalid psiphon config (expected JSON, base64, or \"hiddify\")".into())
+}
+
 pub struct PsiphonOutbound {
     tag: String,
     networks: Vec<String>,
     deps: Vec<String>,
     controller: Arc<PsiphonController>,
+    ctx: ProtocolContext,
     tracker: StatusTracker,
+    last_err: LastError,
     cancel: Mutex<CancelToken>,
+    run_handle: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl PsiphonOutbound {
@@ -732,6 +818,7 @@ impl PsiphonOutbound {
         opts: &PsiphonOutboundOptions,
         ctx: &ProtocolContext,
     ) -> Result<Arc<Self>, String> {
+        let log = ctx.logger.with_tag(format!("outbound/psiphon[{tag}]"));
         let deps = if opts.dialer.detour.is_empty() {
             Vec::new()
         } else {
@@ -742,49 +829,159 @@ impl PsiphonOutbound {
             Some(Arc::clone(&ctx.outbound_manager)),
             Some(ctx.dns_manager()),
         )?;
-        let mut pcfg = if !opts.config.trim().is_empty() {
-            serde_json::from_str::<PsiphonConfig>(&opts.config)
-                .map_err(|e| format!("psiphon config JSON: {e}"))?
-        } else {
-            PsiphonConfig::default()
+
+        let (raw_cfg, used_fallback_hiddify) = resolve_psiphon_config_bytes(&opts.config)?;
+        if used_fallback_hiddify {
+            log.warn("this build has no embedded hiddify psiphon config, using the default psiphon config");
+        }
+        let mut pcfg = PsiphonConfig::load_json(&raw_cfg)
+            .map_err(|e| format!("parse psiphon config: {e}"))?;
+
+        let pick = |explicit: &str, from_cfg: &str, fallback: &str| -> String {
+            if !explicit.trim().is_empty() {
+                explicit.trim().to_string()
+            } else if !from_cfg.trim().is_empty() {
+                from_cfg.trim().to_string()
+            } else {
+                fallback.to_string()
+            }
         };
-        if !opts.data_directory.is_empty() {
-            pcfg.data_root_directory = opts.data_directory.clone();
+
+        pcfg.propagation_channel_id = pick(
+            &opts.propagation_channel_id,
+            &pcfg.propagation_channel_id,
+            PSIPHON_DEFAULT_PROPAGATION_CHANNEL_ID,
+        );
+        pcfg.sponsor_id = pick(
+            &opts.sponsor_id,
+            &pcfg.sponsor_id,
+            PSIPHON_DEFAULT_SPONSOR_ID,
+        );
+        pcfg.network_id = pick(
+            &opts.network_id,
+            &pcfg.network_id,
+            PSIPHON_DEFAULT_NETWORK_ID,
+        );
+        pcfg.client_platform = pick(
+            &opts.client_platform,
+            &pcfg.client_platform,
+            psiphon_default_client_platform(),
+        );
+        pcfg.client_version = pick(&opts.client_version, &pcfg.client_version, "");
+        pcfg.remote_server_list_url = pick(
+            &opts.remote_server_list_url,
+            &pcfg.remote_server_list_url,
+            PSIPHON_DEFAULT_REMOTE_SERVER_LIST_URL,
+        );
+        pcfg.remote_server_list_download_filename = pick(
+            &opts.remote_server_list_download_filename,
+            &pcfg.remote_server_list_download_filename,
+            PSIPHON_DEFAULT_REMOTE_SERVER_LIST_FILENAME,
+        );
+        pcfg.remote_server_list_signature_public_key = pick(
+            &opts.remote_server_list_signature_public_key,
+            &pcfg.remote_server_list_signature_public_key,
+            PSIPHON_DEFAULT_SIGNATURE_PUBLIC_KEY,
+        );
+        pcfg.egress_region = pick(&opts.egress_region, &pcfg.egress_region, "");
+        pcfg.upstream_proxy_url = pick(&opts.upstream_proxy_url, &pcfg.upstream_proxy_url, "");
+
+        // `applyTunnelProtocols` (`protocol/psiphon/h_tunnel_protocols.go` 1:1 parity):
+        // Behind a proxy detour, scanner is off -> TCP-only `CHAINED_PROTOCOLS` + `DisableTactics`.
+        if pcfg.inproxy_tunnel_protocol_selection_probability.is_none() {
+            pcfg.inproxy_tunnel_protocol_selection_probability = Some(0.0);
         }
-        if !opts.egress_region.is_empty() {
-            pcfg.egress_region = opts.egress_region.clone();
+        if pcfg.inproxy_tunnel_protocol_prefer_probability.is_none() {
+            pcfg.inproxy_tunnel_protocol_prefer_probability = Some(0.0);
         }
-        if !opts.propagation_channel_id.is_empty() {
-            pcfg.propagation_channel_id = opts.propagation_channel_id.clone();
-        }
-        if !opts.sponsor_id.is_empty() {
-            pcfg.sponsor_id = opts.sponsor_id.clone();
-        }
-        if !opts.remote_server_list_url.is_empty() {
-            pcfg.remote_server_list_url = opts.remote_server_list_url.clone();
-        }
-        if !opts.upstream_proxy_url.is_empty() {
-            pcfg.upstream_proxy_url = opts.upstream_proxy_url.clone();
-        }
-        if let Some(d) = opts.establish_tunnel_timeout.as_duration() {
-            pcfg.establish_tunnel_timeout_seconds = Some(d.as_secs() as i64);
-        }
-        if let Some(ref sc) = opts.scanner {
-            if sc.enabled.unwrap_or(true) {
-                pcfg.fronted_meek_cdn_scan_use_built_in_spec = true;
+        let behind_detour = !opts.dialer.detour.is_empty()
+            && !opts.dialer.detour.eq_ignore_ascii_case("direct")
+            && !opts.dialer.detour.starts_with("direct");
+        let scanner_enabled = if behind_detour {
+            opts.scanner
+                .as_ref()
+                .and_then(|s| s.enabled)
+                .unwrap_or(false)
+        } else {
+            opts.scanner
+                .as_ref()
+                .and_then(|s| s.enabled)
+                .unwrap_or(true)
+        };
+        if !scanner_enabled {
+            if pcfg.limit_tunnel_protocols.is_empty() {
+                pcfg.limit_tunnel_protocols =
+                    CHAINED_PROTOCOLS.iter().map(|s| (*s).to_string()).collect();
+                pcfg.disable_tactics = true;
+            }
+        } else {
+            if pcfg.limit_tunnel_protocols.is_empty() {
+                pcfg.limit_tunnel_protocols = FIRST_HOP_PROTOCOLS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+            }
+            pcfg.fronted_meek_cdn_scan_use_built_in_spec = true;
+            if let Some(sc) = opts.scanner.as_ref().filter(|s| !s.sets.is_empty()) {
                 pcfg.fronted_meek_cdn_scan_built_in_sets = sc.sets.to_vec();
             }
+            pcfg.emit_diagnostic_notices = true;
         }
+
+        pcfg.allow_default_dns_resolver_with_bind_to_device = opts
+            .allow_default_dns_resolver_with_bind_to_device
+            .unwrap_or(true);
+        let timeout_secs = opts
+            .establish_tunnel_timeout
+            .as_duration()
+            .map(|d| (d.as_secs() as i64).max(1))
+            .filter(|&s| s > 0)
+            .unwrap_or(PSIPHON_DEFAULT_ESTABLISH_TIMEOUT_SECS);
+        pcfg.establish_tunnel_timeout_seconds = Some(timeout_secs);
+
+        let base_data_dir = if opts.data_directory.trim().is_empty() {
+            PSIPHON_DEFAULT_DATA_DIRECTORY
+        } else {
+            opts.data_directory.trim()
+        };
+        let base_path = PathBuf::from(base_data_dir);
+        pcfg.data_root_directory = base_path
+            .join(psiphon_instance_directory(&tag))
+            .to_string_lossy()
+            .into_owned();
+        pcfg.migrate_data_store_directory = base_data_dir.to_string();
+        pcfg.migrate_obfuscated_server_list_download_directory = base_data_dir.to_string();
+        pcfg.migrate_remote_server_list_download_filename = base_path
+            .join("server_list_compressed")
+            .to_string_lossy()
+            .into_owned();
+        pcfg.disable_local_http_proxy = true;
+        pcfg.disable_local_socks_proxy = true;
+
+        pcfg.commit(true)
+            .map_err(|e| format!("psiphon config.Commit: {e}"))?;
+        open_data_store(&pcfg).map_err(|e| format!("psiphon open_data_store: {e}"))?;
+
         let controller = PsiphonController::with_dialer(pcfg, dialer)
             .map_err(|e| format!("psiphon controller: {e}"))?;
 
+        // Go `protocol/psiphon/outbound.go:117` parity: Psiphon SSH supports TCP only.
+        let networks = if opts.network.is_empty() {
+            vec!["tcp".to_string()]
+        } else {
+            default_networks(&opts.network)
+        };
+
         Ok(Arc::new(Self {
             tag,
-            networks: default_networks(&opts.network),
+            networks,
             deps,
             controller,
+            ctx: ctx.clone(),
             tracker: StatusTracker::new(),
+            last_err: LastError::new(),
             cancel: Mutex::new(CancelToken::new()),
+            run_handle: AsyncMutex::new(None),
         }))
     }
 }
@@ -793,30 +990,35 @@ impl PsiphonOutbound {
 impl Dialer for PsiphonOutbound {
     async fn dial_stream(
         &self,
-        _cancel: &CancelToken,
+        cancel: &CancelToken,
         destination: &Socksaddr,
     ) -> io::Result<BoxStream> {
-        self.controller
-            .dial(&destination.to_string())
+        match self
+            .controller
+            .dial_with_cancel(cancel, &destination.to_string(), true)
             .await
-            .map_err(|e| io::Error::other(e.to_string()))
+        {
+            Ok(stream) => {
+                self.last_err.set(None);
+                Ok(stream)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.last_err.set(Some(msg.clone()));
+                Err(io::Error::other(msg))
+            }
+        }
     }
 
     async fn listen_packet(
         &self,
-        cancel: &CancelToken,
-        destination: &Socksaddr,
+        _cancel: &CancelToken,
+        _destination: &Socksaddr,
     ) -> io::Result<ArcPacketConn> {
-        let s = self
-            .dial_stream(cancel, &request_destination(UOT_VERSION))
-            .await?;
-        Ok(Arc::new(UotConn::new_lazy(
-            s,
-            UotRequest {
-                is_connect: false,
-                destination: destination.clone(),
-            },
-        )?))
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "UDP is not supported by psiphon outbound",
+        ))
     }
 }
 
@@ -827,15 +1029,41 @@ impl Lifecycle for PsiphonOutbound {
             let tok = CancelToken::new();
             *self.cancel.lock() = tok.clone();
             let ctrl = Arc::clone(&self.controller);
-            tokio::spawn(async move {
-                ctrl.run(tok).await;
+            let log = self
+                .ctx
+                .logger
+                .with_tag(format!("outbound/psiphon[{}]", self.tag));
+            let handle = tokio::spawn(async move {
+                let mut backoff = std::time::Duration::from_secs(5);
+                loop {
+                    if tok.is_cancelled() {
+                        break;
+                    }
+                    ctrl.run(tok.clone()).await;
+                    if tok.is_cancelled() {
+                        break;
+                    }
+                    log.warn(format!(
+                        "psiphon controller stopped before shutdown, retrying in {}s",
+                        backoff.as_secs()
+                    ));
+                    tokio::select! {
+                        _ = tok.cancelled() => break,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(std::time::Duration::from_secs(300));
+                }
             });
+            *self.run_handle.lock().await = Some(handle);
         }
         Ok(())
     }
 
     async fn close(&self) -> io::Result<()> {
         self.cancel.lock().cancel();
+        if let Some(handle) = self.run_handle.lock().await.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+        }
         Ok(())
     }
 }
@@ -855,7 +1083,22 @@ impl Outbound for PsiphonOutbound {
         &self.deps
     }
     fn status(&self) -> ProxyStatus {
-        self.tracker.status(self.controller.has_active_tunnel())
+        let base = self.tracker.status(self.controller.has_active_tunnel());
+        if base == ProxyStatus::Connecting && self.controller.is_establishing() {
+            ProxyStatus::Searching
+        } else {
+            base
+        }
+    }
+    fn status_error(&self) -> Option<String> {
+        if self.controller.has_active_tunnel() {
+            None
+        } else {
+            self.last_err.get()
+        }
+    }
+    fn close_idle_connections(&self) {
+        self.controller.network_changed();
     }
 }
 
@@ -2948,4 +3191,113 @@ fn apply_xray_stream_settings(ss: &Map<String, Value>, out_map: &mut Map<String,
     }
 
     let _ = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+}
+
+#[cfg(test)]
+mod psiphon_hiddify_tests {
+    use super::*;
+    use sing_box_common::adapter::{
+        ConnectionTracker, OutboundManager, PreMatchAction, PreMatchResult, Router, RuleSet,
+    };
+    use sing_box_common::log::ContextLogger;
+    use sing_box_common::monitoring::MonitoringHub;
+    use sing_box_dns::DnsRouter;
+    use sing_box_option::dns::DNSOptions;
+    use sing_box_option::protocol::DialerOptions;
+
+    struct DummyObMgr;
+    impl OutboundManager for DummyObMgr {
+        fn outbound(&self, _tag: &str) -> Option<Arc<dyn Outbound>> {
+            None
+        }
+        fn default_outbound(&self) -> Option<Arc<dyn Outbound>> {
+            None
+        }
+        fn outbounds(&self) -> Vec<Arc<dyn Outbound>> {
+            Vec::new()
+        }
+    }
+
+    struct DummyRouter;
+    #[async_trait]
+    impl Lifecycle for DummyRouter {}
+    #[async_trait]
+    impl Router for DummyRouter {
+        async fn route_stream(&self, _: CancelToken, _: BoxStream, _: InboundContext) -> io::Result<()> {
+            Ok(())
+        }
+        async fn route_packet_conn(&self, _: CancelToken, _: ArcPacketConn, _: InboundContext) -> io::Result<()> {
+            Ok(())
+        }
+        fn pre_match(&self, _: &InboundContext, _: &[u8]) -> PreMatchResult {
+            PreMatchResult {
+                action: PreMatchAction::Continue,
+                outbound: None,
+                destination: None,
+                udp_timeout: None,
+            }
+        }
+        async fn hijack_dns_packet(&self, _: &CancelToken, _: &[u8], _: &InboundContext) -> io::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+        fn rule_set(&self, _: &str) -> Option<Arc<dyn RuleSet>> {
+            None
+        }
+        fn append_tracker(&self, _: Arc<dyn ConnectionTracker>) {}
+        fn reset_network(&self) {}
+    }
+
+    #[tokio::test]
+    async fn test_psiphon_hiddify_sentinel_config_and_tcp_only_networks() {
+        let mgr: Arc<dyn OutboundManager> = Arc::new(DummyObMgr);
+        let mon = MonitoringHub::new(None, false);
+        let logger = ContextLogger::nop();
+        let dns = DnsRouter::from_options(
+            &DNSOptions::default(),
+            Some(Arc::clone(&mgr)),
+            Some(Arc::clone(&mon)),
+            logger.clone(),
+        )
+        .unwrap();
+        let ctx = ProtocolContext {
+            outbound_manager: mgr,
+            endpoint_manager: None,
+            dns_router: dns,
+            router: Arc::new(DummyRouter),
+            monitoring: mon,
+            interface_monitor: None,
+            warp_store: None,
+            logger,
+        };
+
+        let tmp = std::env::temp_dir().join("psiphon-hiddify-sentinel-test");
+        let opts = PsiphonOutboundOptions {
+            dialer: DialerOptions {
+                detour: "select".into(),
+                ..Default::default()
+            },
+            config: "hiddify".into(),
+            data_directory: tmp.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let ob = PsiphonOutbound::from_options(
+            "§chain-extra-security · Psiphon · Auto §hide§".into(),
+            &opts,
+            &ctx,
+        )
+        .expect("PsiphonOutbound must accept config='hiddify' sentinel without HInvalid");
+        assert_eq!(ob.outbound_type(), TYPE_PSIPHON);
+        assert_eq!(ob.networks(), &["tcp".to_string()]);
+        assert_eq!(ob.dependencies(), &["select".to_string()]);
+
+        // UDP listen_packet must fail immediately with Unsupported so `dns-multi-remote` falls back to DoH in 0ms
+        let udp_err = ob
+            .listen_packet(&CancelToken::new(), &Socksaddr::parse("1.1.1.1:53"))
+            .await
+            .err()
+            .expect("Psiphon listen_packet must reject UDP");
+        assert_eq!(udp_err.kind(), io::ErrorKind::Unsupported);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

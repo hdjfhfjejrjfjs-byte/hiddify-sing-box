@@ -37,37 +37,115 @@ fn default_group_networks() -> Vec<String> {
 }
 
 // ============================================================================
-// Interruptible Connection Group (`interrupt_exist_connections` support)
+// Interruptible Connection Group (`interrupt_exist_connections` zero-leak support)
 // ============================================================================
 
+type WatchWaitFuture = Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync>>;
+
+#[derive(Clone)]
+struct InterruptTicket {
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl InterruptTicket {
+    fn is_interrupted(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    async fn cancelled(&mut self) {
+        while !*self.rx.borrow_and_update() {
+            if self.rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
 struct InterruptGroup {
-    token: Mutex<CancelToken>,
+    tx: Mutex<tokio::sync::watch::Sender<bool>>,
 }
 
 impl InterruptGroup {
     fn new() -> Self {
-        Self {
-            token: Mutex::new(CancelToken::new()),
-        }
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        Self { tx: Mutex::new(tx) }
     }
 
-    fn child_token(&self) -> CancelToken {
-        self.token.lock().child()
+    fn subscribe(&self) -> InterruptTicket {
+        InterruptTicket {
+            rx: self.tx.lock().subscribe(),
+        }
     }
 
     fn interrupt_all(&self, external_only: bool, is_external_switch: bool) {
         if external_only && !is_external_switch {
             return;
         }
-        let mut guard = self.token.lock();
-        let old = std::mem::replace(&mut *guard, CancelToken::new());
-        old.cancel();
+        let (fresh_tx, _fresh_rx) = tokio::sync::watch::channel(false);
+        let old_tx = {
+            let mut guard = self.tx.lock();
+            std::mem::replace(&mut *guard, fresh_tx)
+        };
+        let _ = old_tx.send(true);
     }
 }
 
+fn interrupted_stream_err() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "connection interrupted by group switch",
+    )
+}
+
+fn interrupted_packet_err() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "packet connection interrupted by group switch",
+    )
+}
+
 struct InterruptibleStream {
-    inner: BoxStream,
-    token: CancelToken,
+    inner: Option<BoxStream>,
+    rx: tokio::sync::watch::Receiver<bool>,
+    wait_fut: Option<WatchWaitFuture>,
+}
+
+impl InterruptibleStream {
+    fn new(inner: BoxStream, ticket: InterruptTicket) -> Self {
+        Self {
+            inner: Some(inner),
+            rx: ticket.rx,
+            wait_fut: None,
+        }
+    }
+
+    /// Registers `cx.waker()` on the group generation watch channel and immediately drops
+    /// `self.inner` (closing the old outbound socket) as soon as `interrupt_all` fires.
+    fn poll_interrupted(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.inner.is_none() || *self.rx.borrow() {
+            self.inner = None;
+            self.wait_fut = None;
+            return true;
+        }
+        if self.wait_fut.is_none() {
+            let mut rx = self.rx.clone();
+            self.wait_fut = Some(Box::pin(async move {
+                while !*rx.borrow_and_update() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        if let Some(ref mut fut) = self.wait_fut {
+            if fut.as_mut().poll(cx).is_ready() {
+                self.inner = None;
+                self.wait_fut = None;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 impl AsyncRead for InterruptibleStream {
@@ -76,13 +154,13 @@ impl AsyncRead for InterruptibleStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.token.is_cancelled() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "connection interrupted by group switch",
-            )));
+        if self.poll_interrupted(cx) {
+            return Poll::Ready(Err(interrupted_stream_err()));
         }
-        Pin::new(&mut *self.inner).poll_read(cx, buf)
+        let Some(ref mut s) = self.inner else {
+            return Poll::Ready(Err(interrupted_stream_err()));
+        };
+        Pin::new(&mut **s).poll_read(cx, buf)
     }
 }
 
@@ -92,86 +170,185 @@ impl AsyncWrite for InterruptibleStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.token.is_cancelled() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "connection interrupted by group switch",
-            )));
+        if self.poll_interrupted(cx) {
+            return Poll::Ready(Err(interrupted_stream_err()));
         }
-        Pin::new(&mut *self.inner).poll_write(cx, buf)
+        let Some(ref mut s) = self.inner else {
+            return Poll::Ready(Err(interrupted_stream_err()));
+        };
+        Pin::new(&mut **s).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.inner).poll_flush(cx)
+        if self.poll_interrupted(cx) {
+            return Poll::Ready(Err(interrupted_stream_err()));
+        }
+        let Some(ref mut s) = self.inner else {
+            return Poll::Ready(Err(interrupted_stream_err()));
+        };
+        Pin::new(&mut **s).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.inner).poll_shutdown(cx)
+        let Some(ref mut s) = self.inner else {
+            return Poll::Ready(Ok(()));
+        };
+        Pin::new(&mut **s).poll_shutdown(cx)
     }
 }
 
 impl AsyncStream for InterruptibleStream {}
 
 struct InterruptiblePacketConn {
-    inner: ArcPacketConn,
-    token: CancelToken,
+    inner: RwLock<Option<ArcPacketConn>>,
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl InterruptiblePacketConn {
+    fn new(inner: ArcPacketConn, ticket: InterruptTicket) -> Self {
+        Self {
+            inner: RwLock::new(Some(inner)),
+            rx: ticket.rx,
+        }
+    }
+
+    async fn close_and_take(&self) {
+        let taken = self.inner.write().take();
+        if let Some(c) = taken {
+            let _ = c.close().await;
+        }
+    }
 }
 
 #[async_trait]
 impl AsyncPacketConn for InterruptiblePacketConn {
     async fn read_packet(&self, buf: &mut PacketBuf) -> io::Result<Socksaddr> {
+        if *self.rx.borrow() {
+            self.close_and_take().await;
+            return Err(interrupted_packet_err());
+        }
+        let Some(conn) = self.inner.read().clone() else {
+            return Err(interrupted_packet_err());
+        };
+        let mut ticket = InterruptTicket {
+            rx: self.rx.clone(),
+        };
         tokio::select! {
-            _ = self.token.cancelled() => Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "packet connection interrupted by group switch",
-            )),
-            r = self.inner.read_packet(buf) => r,
+            biased;
+            _ = ticket.cancelled() => {
+                self.close_and_take().await;
+                Err(interrupted_packet_err())
+            }
+            r = conn.read_packet(buf) => r,
         }
     }
 
     async fn write_packet(&self, packet: PacketBuf, destination: &Socksaddr) -> io::Result<()> {
-        if self.token.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "packet connection interrupted by group switch",
-            ));
+        if *self.rx.borrow() {
+            self.close_and_take().await;
+            return Err(interrupted_packet_err());
         }
-        self.inner.write_packet(packet, destination).await
+        let Some(conn) = self.inner.read().clone() else {
+            return Err(interrupted_packet_err());
+        };
+        let mut ticket = InterruptTicket {
+            rx: self.rx.clone(),
+        };
+        tokio::select! {
+            biased;
+            _ = ticket.cancelled() => {
+                self.close_and_take().await;
+                Err(interrupted_packet_err())
+            }
+            r = conn.write_packet(packet, destination) => r,
+        }
     }
 
     fn local_addr(&self) -> io::Result<Socksaddr> {
-        self.inner.local_addr()
+        let Some(conn) = self.inner.read().clone() else {
+            return Err(interrupted_packet_err());
+        };
+        conn.local_addr()
+    }
+
+    async fn close(&self) -> io::Result<()> {
+        self.close_and_take().await;
+        Ok(())
     }
 }
 
-fn maybe_wrap_stream(
+fn wrap_stream_with_ticket(
     stream: BoxStream,
     interrupt: bool,
-    group: &InterruptGroup,
-) -> BoxStream {
+    ticket: InterruptTicket,
+) -> io::Result<BoxStream> {
     if interrupt {
-        Box::new(InterruptibleStream {
-            inner: stream,
-            token: group.child_token(),
-        })
+        if ticket.is_interrupted() {
+            drop(stream);
+            return Err(interrupted_stream_err());
+        }
+        Ok(Box::new(InterruptibleStream::new(stream, ticket)))
     } else {
-        stream
+        Ok(stream)
     }
 }
 
-fn maybe_wrap_packet(
+fn wrap_packet_with_ticket(
     conn: ArcPacketConn,
     interrupt: bool,
-    group: &InterruptGroup,
-) -> ArcPacketConn {
+    ticket: InterruptTicket,
+) -> io::Result<ArcPacketConn> {
     if interrupt {
-        Arc::new(InterruptiblePacketConn {
-            inner: conn,
-            token: group.child_token(),
-        })
+        if ticket.is_interrupted() {
+            tokio::spawn(async move {
+                let _ = conn.close().await;
+            });
+            return Err(interrupted_packet_err());
+        }
+        Ok(Arc::new(InterruptiblePacketConn::new(conn, ticket)))
     } else {
-        conn
+        Ok(conn)
     }
+}
+
+async fn await_stream_guarded<F>(
+    fut: F,
+    interrupt: bool,
+    mut ticket: InterruptTicket,
+) -> io::Result<BoxStream>
+where
+    F: std::future::Future<Output = io::Result<BoxStream>>,
+{
+    let s = if interrupt {
+        tokio::select! {
+            biased;
+            _ = ticket.cancelled() => return Err(interrupted_stream_err()),
+            res = fut => res?,
+        }
+    } else {
+        fut.await?
+    };
+    wrap_stream_with_ticket(s, interrupt, ticket)
+}
+
+async fn await_packet_guarded<F>(
+    fut: F,
+    interrupt: bool,
+    mut ticket: InterruptTicket,
+) -> io::Result<ArcPacketConn>
+where
+    F: std::future::Future<Output = io::Result<ArcPacketConn>>,
+{
+    let p = if interrupt {
+        tokio::select! {
+            biased;
+            _ = ticket.cancelled() => return Err(interrupted_packet_err()),
+            res = fut => res?,
+        }
+    } else {
+        fut.await?
+    };
+    wrap_packet_with_ticket(p, interrupt, ticket)
 }
 
 fn lookup_member(mgr: &Arc<dyn OutboundManager>, tag: &str) -> io::Result<Arc<dyn Outbound>> {
@@ -246,13 +423,15 @@ impl Dialer for SelectorOutbound {
         cancel: &CancelToken,
         destination: &Socksaddr,
     ) -> io::Result<BoxStream> {
+        // Subscribe BEFORE reading `selected` so an overlapping `select_outbound` aborts this dial too
+        let ticket = self.interrupt_group.subscribe();
         let out = self.current_outbound()?;
-        let s = out.dial_stream(cancel, destination).await?;
-        Ok(maybe_wrap_stream(
-            s,
+        await_stream_guarded(
+            out.dial_stream(cancel, destination),
             self.should_interrupt(),
-            &self.interrupt_group,
-        ))
+            ticket,
+        )
+        .await
     }
 
     async fn listen_packet(
@@ -260,13 +439,14 @@ impl Dialer for SelectorOutbound {
         cancel: &CancelToken,
         destination: &Socksaddr,
     ) -> io::Result<ArcPacketConn> {
+        let ticket = self.interrupt_group.subscribe();
         let out = self.current_outbound()?;
-        let p = out.listen_packet(cancel, destination).await?;
-        Ok(maybe_wrap_packet(
-            p,
+        await_packet_guarded(
+            out.listen_packet(cancel, destination),
             self.should_interrupt(),
-            &self.interrupt_group,
-        ))
+            ticket,
+        )
+        .await
     }
 }
 
@@ -320,13 +500,14 @@ impl Outbound for SelectorOutbound {
         cancel: &CancelToken,
         ctx: &InboundContext,
     ) -> io::Result<BoxStream> {
+        let ticket = self.interrupt_group.subscribe();
         let out = self.current_outbound()?;
-        let s = out.dial_with_context(cancel, ctx).await?;
-        Ok(maybe_wrap_stream(
-            s,
+        await_stream_guarded(
+            out.dial_with_context(cancel, ctx),
             self.should_interrupt(),
-            &self.interrupt_group,
-        ))
+            ticket,
+        )
+        .await
     }
 
     async fn listen_packet_with_context(
@@ -334,13 +515,14 @@ impl Outbound for SelectorOutbound {
         cancel: &CancelToken,
         ctx: &InboundContext,
     ) -> io::Result<ArcPacketConn> {
+        let ticket = self.interrupt_group.subscribe();
         let out = self.current_outbound()?;
-        let p = out.listen_packet_with_context(cancel, ctx).await?;
-        Ok(maybe_wrap_packet(
-            p,
+        await_packet_guarded(
+            out.listen_packet_with_context(cancel, ctx),
             self.should_interrupt(),
-            &self.interrupt_group,
-        ))
+            ticket,
+        )
+        .await
     }
 
     fn as_group(&self) -> Option<&dyn OutboundGroup> {
@@ -361,20 +543,27 @@ impl OutboundGroup for SelectorOutbound {
         if !self.members.iter().any(|m| m == tag) {
             return false;
         }
-        let changed = {
+        let prev = {
             let mut sel = self.selected.write();
             if sel.as_str() == tag {
-                false
+                None
             } else {
-                *sel = tag.to_string();
-                true
+                Some(std::mem::replace(&mut *sel, tag.to_string()))
             }
         };
         self.monitoring
             .keep_top()
             .pin_selector_choice(tag.to_string());
-        if changed && self.should_interrupt() {
-            self.interrupt_group.interrupt_all(false, true);
+        if let Some(prev_tag) = prev {
+            if self.should_interrupt() {
+                self.interrupt_group.interrupt_all(false, true);
+            }
+            if let Some(prev_ob) = self.outbound_manager.outbound(&prev_tag) {
+                prev_ob.close_idle_connections();
+            }
+        }
+        if !self.tag.is_empty() {
+            self.monitoring.signal_change(&self.tag);
         }
         true
     }
@@ -482,22 +671,24 @@ impl UrlTestOutbound {
 
     pub fn recompute_best(&self) {
         let current = self.selected.read().clone();
+        let is_member_alive = |m: &str| -> Option<u16> {
+            if !self.monitoring.keep_top().is_kept(m) {
+                return None;
+            }
+            self.monitoring
+                .history(m)
+                .filter(|h| h.is_alive())
+                .map(|h| h.delay_ms)
+        };
+
         let next = if self.failover_mode {
             // H: `mode: failover` keeps the current healthy member, or falls back in config order
-            let current_healthy = self
-                .monitoring
-                .history(&current)
-                .is_some_and(|h| h.delay_ms > 0 && h.error.is_none());
-            if current_healthy {
+            if is_member_alive(&current).is_some() {
                 current.clone()
             } else {
                 self.members
                     .iter()
-                    .find(|m| {
-                        self.monitoring
-                            .history(m)
-                            .is_some_and(|h| h.delay_ms > 0 && h.error.is_none())
-                    })
+                    .find(|m| is_member_alive(m).is_some())
                     .cloned()
                     .unwrap_or_else(|| current.clone())
             }
@@ -505,20 +696,15 @@ impl UrlTestOutbound {
             let mut best_tag: Option<String> = None;
             let mut best_delay = u16::MAX;
             for m in &self.members {
-                if let Some(h) = self.monitoring.history(m) {
-                    if h.delay_ms > 0 && h.error.is_none() && h.delay_ms < best_delay {
-                        best_delay = h.delay_ms;
+                if let Some(d) = is_member_alive(m) {
+                    if d < best_delay {
+                        best_delay = d;
                         best_tag = Some(m.clone());
                     }
                 }
             }
             if let Some(bt) = best_tag {
-                let cur_delay = self
-                    .monitoring
-                    .history(&current)
-                    .filter(|h| h.delay_ms > 0 && h.error.is_none())
-                    .map(|h| h.delay_ms);
-                match cur_delay {
+                match is_member_alive(&current) {
                     Some(cd) if cd <= best_delay.saturating_add(self.tolerance) => current.clone(),
                     _ => bt,
                 }
@@ -529,8 +715,14 @@ impl UrlTestOutbound {
 
         if next != current {
             *self.selected.write() = next;
-            if self.interrupt_exist {
+            if self.should_interrupt() {
                 self.interrupt_group.interrupt_all(false, false);
+            }
+            if let Some(prev_ob) = self.outbound_manager.outbound(&current) {
+                prev_ob.close_idle_connections();
+            }
+            if !self.tag.is_empty() {
+                self.monitoring.signal_change(&self.tag);
             }
         }
     }
@@ -554,13 +746,14 @@ impl Dialer for UrlTestOutbound {
         cancel: &CancelToken,
         destination: &Socksaddr,
     ) -> io::Result<BoxStream> {
+        let ticket = self.interrupt_group.subscribe();
         let out = self.current_outbound()?;
-        let s = out.dial_stream(cancel, destination).await?;
-        Ok(maybe_wrap_stream(
-            s,
+        await_stream_guarded(
+            out.dial_stream(cancel, destination),
             self.should_interrupt(),
-            &self.interrupt_group,
-        ))
+            ticket,
+        )
+        .await
     }
 
     async fn listen_packet(
@@ -568,13 +761,14 @@ impl Dialer for UrlTestOutbound {
         cancel: &CancelToken,
         destination: &Socksaddr,
     ) -> io::Result<ArcPacketConn> {
+        let ticket = self.interrupt_group.subscribe();
         let out = self.current_outbound()?;
-        let p = out.listen_packet(cancel, destination).await?;
-        Ok(maybe_wrap_packet(
-            p,
+        await_packet_guarded(
+            out.listen_packet(cancel, destination),
             self.should_interrupt(),
-            &self.interrupt_group,
-        ))
+            ticket,
+        )
+        .await
     }
 }
 
@@ -652,13 +846,14 @@ impl Outbound for UrlTestOutbound {
         cancel: &CancelToken,
         ctx: &InboundContext,
     ) -> io::Result<BoxStream> {
+        let ticket = self.interrupt_group.subscribe();
         let out = self.current_outbound()?;
-        let s = out.dial_with_context(cancel, ctx).await?;
-        Ok(maybe_wrap_stream(
-            s,
+        await_stream_guarded(
+            out.dial_with_context(cancel, ctx),
             self.should_interrupt(),
-            &self.interrupt_group,
-        ))
+            ticket,
+        )
+        .await
     }
 
     async fn listen_packet_with_context(
@@ -666,13 +861,14 @@ impl Outbound for UrlTestOutbound {
         cancel: &CancelToken,
         ctx: &InboundContext,
     ) -> io::Result<ArcPacketConn> {
+        let ticket = self.interrupt_group.subscribe();
         let out = self.current_outbound()?;
-        let p = out.listen_packet_with_context(cancel, ctx).await?;
-        Ok(maybe_wrap_packet(
-            p,
+        await_packet_guarded(
+            out.listen_packet_with_context(cancel, ctx),
             self.should_interrupt(),
-            &self.interrupt_group,
-        ))
+            ticket,
+        )
+        .await
     }
 
     fn as_group(&self) -> Option<&dyn OutboundGroup> {
@@ -718,6 +914,16 @@ impl BalancerStrategy {
             _ => Self::LowestDelay,
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::LowestDelay => "lowest-delay",
+            Self::Random => "random",
+            Self::RoundRobin => "round-robin",
+            Self::ConsistentHashing => "consistent-hashing",
+            Self::StickySessions => "sticky-sessions",
+        }
+    }
 }
 
 pub struct BalancerOutbound {
@@ -732,9 +938,12 @@ pub struct BalancerOutbound {
     max_retry: usize,
     pool_size: usize,
     sticky_fields: Vec<String>,
+    interrupt_exist: bool,
+    interrupt_external: AtomicBool,
+    interrupt_group: InterruptGroup,
     rr_cursor: AtomicUsize,
     sticky_map: Mutex<HashMap<u64, (String, Instant)>>,
-    last_picked: RwLock<String>,
+    shown_member: RwLock<String>,
     outbound_manager: Arc<dyn OutboundManager>,
     monitoring: Arc<MonitoringHub>,
 }
@@ -760,7 +969,6 @@ impl BalancerOutbound {
         } else {
             (opts.pool as usize).min(opts.outbounds.len())
         };
-        let initial = opts.outbounds[0].clone();
 
         Ok(Arc::new(Self {
             tag,
@@ -774,18 +982,43 @@ impl BalancerOutbound {
             max_retry,
             pool_size,
             sticky_fields: opts.sticky_hash.to_vec(),
+            interrupt_exist: opts.interrupt_exist_connections,
+            interrupt_external: AtomicBool::new(false),
+            interrupt_group: InterruptGroup::new(),
             rr_cursor: AtomicUsize::new(0),
             sticky_map: Mutex::new(HashMap::new()),
-            last_picked: RwLock::new(initial),
+            shown_member: RwLock::new(String::new()),
             outbound_manager: Arc::clone(&ctx.outbound_manager),
             monitoring: Arc::clone(&ctx.monitoring),
         }))
     }
 
-    fn candidate_pool(&self) -> Vec<String> {
+    fn should_interrupt(&self) -> bool {
+        self.interrupt_exist || self.interrupt_external.load(Ordering::Acquire)
+    }
+
+    fn effective_ratio(&self) -> f64 {
+        if self.tolerance_ratio > 0.0 {
+            self.tolerance_ratio
+        } else if self.delay_acceptable_ratio > 0.0 {
+            self.delay_acceptable_ratio
+        } else {
+            1.15
+        }
+    }
+
+    fn max_allowed_delay(&self, best: u16) -> u16 {
+        let ratio = self.effective_ratio().max(1.0);
+        ((best as f64 * ratio) as u16).saturating_add(self.tolerance.max(25))
+    }
+
+    fn classify_members(&self) -> (Vec<(String, u16)>, Vec<String>) {
         let mut measured: Vec<(String, u16)> = Vec::new();
         let mut unmeasured: Vec<String> = Vec::new();
         for m in &self.members {
+            if !self.monitoring.keep_top().is_kept(m) {
+                continue;
+            }
             let Some(out) = self.outbound_manager.outbound(m) else {
                 continue;
             };
@@ -793,37 +1026,82 @@ impl BalancerOutbound {
                 continue;
             }
             match self.monitoring.history(m) {
-                Some(h) if h.delay_ms > 0 && h.error.is_none() => {
+                Some(h) if h.is_alive() => {
                     measured.push((m.clone(), h.delay_ms));
                 }
-                Some(h) if h.error.is_some() => {}
-                _ => unmeasured.push(m.clone()),
+                Some(_) => {
+                    // Tested and failed/timed out (`delay_ms == TIMEOUT_DELAY` or `error.is_some()`): exclude
+                }
+                None => unmeasured.push(m.clone()),
             }
         }
+        measured.sort_by_key(|(_, d)| *d);
+        (measured, unmeasured)
+    }
+
+    /// Computes and stabilizes the healthy representative member for `now_selected()`
+    /// (`lowest_delay.go` + `v2/hcore/proxy_info.go:spreadMember` 1:1 parity).
+    fn recompute_representative(&self) -> String {
+        let (measured, unmeasured) = self.classify_members();
+        let current = self.shown_member.read().clone();
+
+        let next = if let Some((best_tag, best_delay)) = measured.first() {
+            let max_allowed = self.max_allowed_delay(*best_delay);
+            let keep_current = !current.is_empty()
+                && measured
+                    .iter()
+                    .find(|(t, _)| t == &current)
+                    .is_some_and(|(_, d)| *d <= max_allowed);
+            if keep_current {
+                current.clone()
+            } else {
+                best_tag.clone()
+            }
+        } else if !unmeasured.is_empty() {
+            if unmeasured.iter().any(|t| t == &current) {
+                current.clone()
+            } else {
+                unmeasured[0].clone()
+            }
+        } else {
+            self.members.first().cloned().unwrap_or_default()
+        };
+
+        if next != current {
+            *self.shown_member.write() = next.clone();
+            if self.strategy == BalancerStrategy::LowestDelay && !current.is_empty() {
+                if self.should_interrupt() {
+                    self.interrupt_group.interrupt_all(false, false);
+                }
+                if let Some(prev_ob) = self.outbound_manager.outbound(&current) {
+                    prev_ob.close_idle_connections();
+                }
+                if !self.tag.is_empty() {
+                    self.monitoring.signal_change(&self.tag);
+                }
+            }
+        }
+        next
+    }
+
+    fn candidate_pool(&self) -> Vec<String> {
+        let (measured, unmeasured) = self.classify_members();
         if measured.is_empty() {
             if !unmeasured.is_empty() {
                 return unmeasured;
             }
             return self.members.clone();
         }
-        measured.sort_by_key(|(_, d)| *d);
         let best = measured[0].1;
-        let ratio = if self.tolerance_ratio > 0.0 {
-            self.tolerance_ratio
-        } else if self.delay_acceptable_ratio > 0.0 {
-            self.delay_acceptable_ratio
-        } else {
-            1.0
-        };
-        let max_allowed = ((best as f64 * ratio.max(1.0)) as u16).saturating_add(self.tolerance.max(25));
+        let max_allowed = self.max_allowed_delay(best);
         let mut pool: Vec<String> = measured
-            .into_iter()
+            .iter()
             .filter(|(_, d)| *d <= max_allowed)
             .take(self.pool_size.max(1))
-            .map(|(t, _)| t)
+            .map(|(t, _)| t.clone())
             .collect();
         if pool.is_empty() {
-            pool.push(self.members[0].clone());
+            pool.push(measured[0].0.clone());
         }
         pool
     }
@@ -859,12 +1137,15 @@ impl BalancerOutbound {
     }
 
     fn pick_ordered(&self, ctx: Option<&InboundContext>, dest: &Socksaddr) -> Vec<String> {
+        let rep = self.recompute_representative();
         let pool = self.candidate_pool();
         if pool.is_empty() {
             return self.members.clone();
         }
         let primary_idx = match self.strategy {
-            BalancerStrategy::LowestDelay => 0,
+            BalancerStrategy::LowestDelay => {
+                pool.iter().position(|t| t == &rep).unwrap_or(0)
+            }
             BalancerStrategy::Random => rand::thread_rng().gen_range(0..pool.len()),
             BalancerStrategy::RoundRobin => {
                 self.rr_cursor.fetch_add(1, Ordering::Relaxed) % pool.len()
@@ -901,7 +1182,6 @@ impl BalancerOutbound {
                 ordered.push(item.clone());
             }
         }
-        *self.last_picked.write() = ordered[0].clone();
         ordered
     }
 }
@@ -913,14 +1193,27 @@ impl Dialer for BalancerOutbound {
         cancel: &CancelToken,
         destination: &Socksaddr,
     ) -> io::Result<BoxStream> {
+        let mut ticket = self.interrupt_group.subscribe();
+        let interrupt = self.should_interrupt();
         let ordered = self.pick_ordered(None, destination);
         let mut last_err = None;
         for tag in ordered.into_iter().take(self.max_retry.max(1)) {
             let out = lookup_member(&self.outbound_manager, &tag)?;
-            match out.dial_stream(cancel, destination).await {
+            let attempt = if interrupt {
+                tokio::select! {
+                    biased;
+                    _ = ticket.cancelled() => return Err(interrupted_stream_err()),
+                    res = out.dial_stream(cancel, destination) => res,
+                }
+            } else {
+                out.dial_stream(cancel, destination).await
+            };
+            match attempt {
                 Ok(s) => {
-                    *self.last_picked.write() = tag;
-                    return Ok(s);
+                    if self.strategy == BalancerStrategy::LowestDelay {
+                        *self.shown_member.write() = tag;
+                    }
+                    return wrap_stream_with_ticket(s, interrupt, ticket);
                 }
                 Err(e) => last_err = Some(e),
             }
@@ -933,14 +1226,27 @@ impl Dialer for BalancerOutbound {
         cancel: &CancelToken,
         destination: &Socksaddr,
     ) -> io::Result<ArcPacketConn> {
+        let mut ticket = self.interrupt_group.subscribe();
+        let interrupt = self.should_interrupt();
         let ordered = self.pick_ordered(None, destination);
         let mut last_err = None;
         for tag in ordered.into_iter().take(self.max_retry.max(1)) {
             let out = lookup_member(&self.outbound_manager, &tag)?;
-            match out.listen_packet(cancel, destination).await {
+            let attempt = if interrupt {
+                tokio::select! {
+                    biased;
+                    _ = ticket.cancelled() => return Err(interrupted_packet_err()),
+                    res = out.listen_packet(cancel, destination) => res,
+                }
+            } else {
+                out.listen_packet(cancel, destination).await
+            };
+            match attempt {
                 Ok(p) => {
-                    *self.last_picked.write() = tag;
-                    return Ok(p);
+                    if self.strategy == BalancerStrategy::LowestDelay {
+                        *self.shown_member.write() = tag;
+                    }
+                    return wrap_packet_with_ticket(p, interrupt, ticket);
                 }
                 Err(e) => last_err = Some(e),
             }
@@ -989,14 +1295,27 @@ impl Outbound for BalancerOutbound {
         cancel: &CancelToken,
         ctx: &InboundContext,
     ) -> io::Result<BoxStream> {
+        let mut ticket = self.interrupt_group.subscribe();
+        let interrupt = self.should_interrupt();
         let ordered = self.pick_ordered(Some(ctx), &ctx.destination);
         let mut last_err = None;
         for tag in ordered.into_iter().take(self.max_retry.max(1)) {
             let out = lookup_member(&self.outbound_manager, &tag)?;
-            match out.dial_with_context(cancel, ctx).await {
+            let attempt = if interrupt {
+                tokio::select! {
+                    biased;
+                    _ = ticket.cancelled() => return Err(interrupted_stream_err()),
+                    res = out.dial_with_context(cancel, ctx) => res,
+                }
+            } else {
+                out.dial_with_context(cancel, ctx).await
+            };
+            match attempt {
                 Ok(s) => {
-                    *self.last_picked.write() = tag;
-                    return Ok(s);
+                    if self.strategy == BalancerStrategy::LowestDelay {
+                        *self.shown_member.write() = tag;
+                    }
+                    return wrap_stream_with_ticket(s, interrupt, ticket);
                 }
                 Err(e) => last_err = Some(e),
             }
@@ -1009,14 +1328,27 @@ impl Outbound for BalancerOutbound {
         cancel: &CancelToken,
         ctx: &InboundContext,
     ) -> io::Result<ArcPacketConn> {
+        let mut ticket = self.interrupt_group.subscribe();
+        let interrupt = self.should_interrupt();
         let ordered = self.pick_ordered(Some(ctx), &ctx.destination);
         let mut last_err = None;
         for tag in ordered.into_iter().take(self.max_retry.max(1)) {
             let out = lookup_member(&self.outbound_manager, &tag)?;
-            match out.listen_packet_with_context(cancel, ctx).await {
+            let attempt = if interrupt {
+                tokio::select! {
+                    biased;
+                    _ = ticket.cancelled() => return Err(interrupted_packet_err()),
+                    res = out.listen_packet_with_context(cancel, ctx) => res,
+                }
+            } else {
+                out.listen_packet_with_context(cancel, ctx).await
+            };
+            match attempt {
                 Ok(p) => {
-                    *self.last_picked.write() = tag;
-                    return Ok(p);
+                    if self.strategy == BalancerStrategy::LowestDelay {
+                        *self.shown_member.write() = tag;
+                    }
+                    return wrap_packet_with_ticket(p, interrupt, ticket);
                 }
                 Err(e) => last_err = Some(e),
             }
@@ -1031,11 +1363,23 @@ impl Outbound for BalancerOutbound {
 
 impl OutboundGroup for BalancerOutbound {
     fn now_selected(&self) -> String {
-        self.last_picked.read().clone()
+        self.recompute_representative()
     }
 
     fn all_members(&self) -> Vec<String> {
         self.members.clone()
+    }
+
+    fn set_interrupt_external(&self, interrupt: bool) {
+        self.interrupt_external.store(interrupt, Ordering::Release);
+    }
+
+    fn is_spreading_balancer(&self) -> bool {
+        self.strategy != BalancerStrategy::LowestDelay
+    }
+
+    fn balancer_strategy_name(&self) -> Option<&str> {
+        Some(self.strategy.as_str())
     }
 }
 
@@ -1691,5 +2035,67 @@ impl Endpoint for HLazyEndpoint {
 
     fn set_keep_idle_connections(&self, keep: bool) {
         self.held.store(keep, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn test_interruptible_stream_wakes_pending_read_and_closes_peer_immediately() {
+        let group = InterruptGroup::new();
+        let (client_raw, mut server_raw) = tokio::io::duplex(4096);
+        let mut wrapped: BoxStream =
+            wrap_stream_with_ticket(Box::new(client_raw), true, group.subscribe()).unwrap();
+
+        let read_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            wrapped.read(&mut buf).await
+        });
+
+        // Give `read_task` time to park in `Poll::Pending`
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        group.interrupt_all(false, true);
+
+        let res = tokio::time::timeout(Duration::from_millis(200), read_task)
+            .await
+            .expect("pending read must wake immediately on group switch")
+            .unwrap();
+        let err = res.expect_err("read must abort on switch");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+
+        // Server side must observe immediate EOF/BrokenPipe because `self.inner` was dropped synchronously
+        let write_after = server_raw.write_all(b"leaked-bytes").await;
+        assert!(write_after.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_in_flight_dial_aborted_when_group_switches_mid_handshake() {
+        let group = InterruptGroup::new();
+        let ticket = group.subscribe();
+
+        let slow_dial = tokio::spawn(async move {
+            await_stream_guarded(
+                async {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    let (a, _b) = tokio::io::duplex(64);
+                    Ok(Box::new(a) as BoxStream)
+                },
+                true,
+                ticket,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        group.interrupt_all(false, true);
+
+        let outcome = tokio::time::timeout(Duration::from_millis(200), slow_dial)
+            .await
+            .expect("in-flight dial must abort immediately on switch")
+            .unwrap();
+        assert_eq!(outcome.err().unwrap().kind(), io::ErrorKind::ConnectionAborted);
     }
 }

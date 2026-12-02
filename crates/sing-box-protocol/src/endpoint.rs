@@ -8,10 +8,10 @@ use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use amneziawg_rs::outline::{
     AwgStreamDialer, DeviceConfig, DialerOptions as AwgDialerOptions, PeerConfig, gen_ipc_string,
@@ -820,6 +820,7 @@ const MASQUE_ENDPOINT_PUBLIC_KEY: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIa
 const WARP_CONNECT_URI: &str = "https://cloudflareaccess.com";
 const WARP_CONNECT_SNI: &str = "consumer-masque.cloudflareclient.com";
 const WARP_API_HOST: &str = "api.cloudflareclient.com";
+const WARP_REG_API_VERSION: &str = "v0i1909051800";
 const WARP_API_VERSION: &str = "v0a4471";
 const WARP_DEFAULT_H2_V4: &str = "162.159.198.2";
 const WARP_DEFAULT_H2_V6: &str = "2606:4700:103::2";
@@ -1993,6 +1994,32 @@ fn generate_clamped_wg_keypair() -> (String, String) {
     )
 }
 
+fn format_utc_rfc3339_millis() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+    let days = total_secs.div_euclid(86_400);
+    let rem = total_secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (proleptic Gregorian UTC)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
+
 async fn register_wg_device_via_dialer(
     dialer: &Arc<dyn Dialer>,
     api_override: Option<SocketAddr>,
@@ -2016,20 +2043,20 @@ async fn register_wg_device_via_dialer(
         generate_clamped_wg_keypair()
     };
 
+    let tos_now = format_utc_rfc3339_millis();
+    // Go `common/cloudflare/api.go:43-50` 1:1 parity: `POST /v0i1909051800/reg`
     let reg_body = serde_json::to_vec(&serde_json::json!({
-        "key": pub_b64,
         "install_id": "",
+        "tos": tos_now,
+        "key": pub_b64,
         "fcm_token": "",
-        "tos": "2025-01-01T00:00:00.000Z",
-        "model": "PC",
-        "type": "Android",
-        "locale": "en_US",
-        "warp_enabled": true
+        "type": "ios",
+        "locale": "en_US"
     }))
     .map_err(io::Error::other)?;
 
-    let reg_path = format!("/{WARP_API_VERSION}/reg");
-    let (status, raw) = cf_api_request_via_dialer(
+    let reg_path = format!("/{WARP_REG_API_VERSION}/reg");
+    let (mut status, mut raw) = cf_api_request_via_dialer(
         dialer,
         api_override,
         http::Method::POST,
@@ -2039,6 +2066,36 @@ async fn register_wg_device_via_dialer(
         cancel,
     )
     .await?;
+    if !(200..300).contains(&status) {
+        let v4471_body = serde_json::to_vec(&serde_json::json!({
+            "key": pub_b64,
+            "key_type": "curve25519",
+            "tunnel_type": "wireguard",
+            "install_id": "",
+            "fcm_token": "",
+            "tos": tos_now,
+            "model": "PC",
+            "type": "Android",
+            "locale": "en_US",
+            "warp_enabled": true
+        }))
+        .map_err(io::Error::other)?;
+        let fallback_path = format!("/{WARP_API_VERSION}/reg");
+        if let Ok((st2, raw2)) = cf_api_request_via_dialer(
+            dialer,
+            api_override,
+            http::Method::POST,
+            &fallback_path,
+            None,
+            Some(v4471_body),
+            cancel,
+        )
+        .await
+        {
+            status = st2;
+            raw = raw2;
+        }
+    }
     if !(200..300).contains(&status) {
         return Err(io::Error::other(format!(
             "WARP device registration returned HTTP {status}"
@@ -2064,11 +2121,11 @@ async fn register_wg_device_via_dialer(
     if !license.trim().is_empty() && !parsed.id.is_empty() && !parsed.token.is_empty() {
         let lic_body = serde_json::to_vec(&serde_json::json!({ "license": license.trim() }))
             .map_err(io::Error::other)?;
-        let acct_path = format!("/{WARP_API_VERSION}/reg/{}/account", parsed.id);
+        let acct_path = format!("/{WARP_REG_API_VERSION}/reg/{}/account", parsed.id);
         let (lic_status, lic_raw) = cf_api_request_via_dialer(
             dialer,
             api_override,
-            http::Method::PUT,
+            http::Method::POST,
             &acct_path,
             Some(&parsed.token),
             Some(lic_body),
@@ -2801,6 +2858,12 @@ impl WarpMasqueBackend {
     }
 }
 
+fn is_chain_hop_tag(tag: &str) -> bool {
+    tag.starts_with("🔒 Extra Security")
+        || tag.starts_with("🔓 Unblocker")
+        || tag.contains("§chain")
+}
+
 #[async_trait]
 impl Dialer for WarpMasqueBackend {
     async fn dial_stream(
@@ -2809,8 +2872,19 @@ impl Dialer for WarpMasqueBackend {
         destination: &Socksaddr,
     ) -> io::Result<BoxStream> {
         let a = self.ensure_active(cancel).await?;
+        let skip_outer_dns = is_chain_hop_tag(&self.tag)
+            || self
+                .ctx
+                .outbound_manager
+                .default_outbound()
+                .is_some_and(|d| d.tag() == self.tag);
+        let l3_ctx = if skip_outer_dns {
+            None
+        } else {
+            Some(&self.ctx)
+        };
         a.stack
-            .dial_resolved_stream(Some(&self.ctx), &[], cancel, destination)
+            .dial_resolved_stream(l3_ctx, &[], cancel, destination)
             .await
     }
 
@@ -2820,8 +2894,19 @@ impl Dialer for WarpMasqueBackend {
         destination: &Socksaddr,
     ) -> io::Result<ArcPacketConn> {
         let a = self.ensure_active(cancel).await?;
+        let skip_outer_dns = is_chain_hop_tag(&self.tag)
+            || self
+                .ctx
+                .outbound_manager
+                .default_outbound()
+                .is_some_and(|d| d.tag() == self.tag);
+        let l3_ctx = if skip_outer_dns {
+            None
+        } else {
+            Some(&self.ctx)
+        };
         a.stack
-            .listen_resolved_packet(Some(&self.ctx), &[], cancel, destination)
+            .listen_resolved_packet(l3_ctx, &[], cancel, destination)
             .await
     }
 }
@@ -2856,10 +2941,14 @@ pub struct WarpEndpoint {
     deps: Vec<String>,
     opts: WARPEndpointOptions,
     ctx: ProtocolContext,
-    api_override: Option<SocketAddr>,
+    api_override: Mutex<Option<SocketAddr>>,
     recreated_wg: AtomicBool,
     recreated_masque: AtomicBool,
     keep_idle: AtomicBool,
+    starting: AtomicBool,
+    bg_started: AtomicBool,
+    lifecycle_cancel: CancelToken,
+    self_weak: Mutex<Option<Weak<Self>>>,
     backend: RwLock<Option<WarpActiveBackend>>,
     init_lock: AsyncMutex<()>,
     tracker: StatusTracker,
@@ -2907,7 +2996,7 @@ impl WarpEndpoint {
         } else {
             opts.unique_identifier.trim().to_string()
         };
-        Ok(Arc::new(Self {
+        let ep = Arc::new(Self {
             tag,
             unique_id,
             mode,
@@ -2915,15 +3004,119 @@ impl WarpEndpoint {
             deps,
             opts: opts.clone(),
             ctx: ctx.clone(),
-            api_override: None,
+            api_override: Mutex::new(None),
             recreated_wg: AtomicBool::new(false),
             recreated_masque: AtomicBool::new(false),
             keep_idle: AtomicBool::new(false),
+            starting: AtomicBool::new(false),
+            bg_started: AtomicBool::new(false),
+            lifecycle_cancel: CancelToken::new(),
+            self_weak: Mutex::new(None),
             backend: RwLock::new(None),
             init_lock: AsyncMutex::new(()),
             tracker: StatusTracker::new(),
             last_err: LastError::new(),
-        }))
+        });
+        *ep.self_weak.lock() = Some(Arc::downgrade(&ep));
+        Ok(ep)
+    }
+
+    fn l3_dns_ctx(&self) -> Option<&ProtocolContext> {
+        let skip_outer_dns = is_chain_hop_tag(&self.tag)
+            || self
+                .ctx
+                .outbound_manager
+                .default_outbound()
+                .is_some_and(|d| d.tag() == self.tag);
+        if skip_outer_dns {
+            None
+        } else {
+            Some(&self.ctx)
+        }
+    }
+
+    /// Waits for `detour_tag` (`protocol/warp/h_detour_wait.go` 1:1 `PathStatus` parity):
+    /// returns immediately when every hop along the detour group path reports `ProxyStatus::Ready`
+    /// (all standard leaf outbounds), or `ProxyStatus::Failed` ("connecting through it anyway"),
+    /// and only waits while an upstream tunnel hop is itself warming (`Registering`/`Searching`)
+    /// or `Connecting`/`Reconnecting` (up to 30s).
+    async fn wait_for_detour_ready(&self, detour_tag: &str, cancel: &CancelToken) {
+        let trimmed = detour_tag.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("direct")
+            || trimmed.starts_with("direct")
+        {
+            return;
+        }
+        let poll_interval = Duration::from_millis(250);
+        let ready_wait_max = Duration::from_secs(30);
+        let mut connecting_elapsed = Duration::ZERO;
+        let mut logged_waiting: Option<String> = None;
+        let log = self
+            .ctx
+            .logger
+            .with_tag(format!("endpoint/warp[{}]", self.tag));
+
+        loop {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let mut cur_tag = trimmed.to_string();
+            let mut not_ready: Option<(String, ProxyStatus)> = None;
+            for _ in 0..8 {
+                let Some(ob) = self.ctx.outbound_manager.outbound(&cur_tag) else {
+                    break;
+                };
+                let st = ob.status();
+                if st != ProxyStatus::Ready && not_ready.is_none() {
+                    not_ready = Some((ob.tag().to_string(), st));
+                }
+                if let Some(g) = ob.as_group() {
+                    let sel = g.now_selected();
+                    if sel.is_empty() || sel == cur_tag {
+                        break;
+                    }
+                    cur_tag = sel;
+                } else {
+                    break;
+                }
+            }
+
+            let Some((nr_tag, status)) = not_ready else {
+                if let Some(prev) = logged_waiting {
+                    log.info(format!("WARP: detour {prev} is ready"));
+                }
+                return;
+            };
+
+            if status == ProxyStatus::Failed {
+                log.warn(format!(
+                    "WARP: detour {nr_tag} failed, connecting through it anyway"
+                ));
+                return;
+            }
+
+            let is_warming = matches!(status, ProxyStatus::Registering | ProxyStatus::Searching);
+            if logged_waiting.as_deref() != Some(nr_tag.as_str()) {
+                log.info(format!("WARP: waiting for detour {nr_tag} ({status:?})"));
+                logged_waiting = Some(nr_tag.clone());
+            }
+
+            if !is_warming {
+                if connecting_elapsed >= ready_wait_max {
+                    log.warn(format!(
+                        "WARP: detour {nr_tag} is still {status:?} after {ready_wait_max:?}, connecting through it anyway"
+                    ));
+                    return;
+                }
+                connecting_elapsed += poll_interval;
+            }
+
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(poll_interval) => {}
+            }
+        }
     }
 
     async fn run_with_warp_api<T, F, Fut>(&self, cancel: &CancelToken, mut op: F) -> io::Result<T>
@@ -2937,10 +3130,13 @@ impl WarpEndpoint {
             .with_tag(format!("endpoint/warp[{}]", self.tag));
         self.tracker.set_override(Some(ProxyStatus::Registering));
 
+        let api_ovr_snap = *self.api_override.lock();
         let res = async {
             if !self.opts.profile.detour.trim().is_empty() {
+                let detour_tag = self.opts.profile.detour.trim().to_string();
+                self.wait_for_detour_ready(&detour_tag, cancel).await;
                 let d_opts = DialerOptions {
-                    detour: self.opts.profile.detour.trim().to_string(),
+                    detour: detour_tag.clone(),
                     ..Default::default()
                 };
                 let dialer = build_dialer(
@@ -2950,10 +3146,23 @@ impl WarpEndpoint {
                 )
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                 log.info(format!(
-                    "registering Cloudflare WARP device via profile.detour={:?}",
-                    self.opts.profile.detour
+                    "registering Cloudflare WARP device via profile.detour={detour_tag:?}"
                 ));
-                return op(dialer, self.api_override).await;
+                match op(Arc::clone(&dialer), api_ovr_snap).await {
+                    Ok(v) => return Ok(v),
+                    Err(first_err) if !cancel.is_cancelled() => {
+                        log.warn(format!(
+                            "initial WARP registration via {detour_tag:?} failed ({first_err}), retrying once after settle"
+                        ));
+                        tokio::select! {
+                            _ = cancel.cancelled() => return Err(first_err),
+                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        }
+                        self.wait_for_detour_ready(&detour_tag, cancel).await;
+                        return op(dialer, api_ovr_snap).await;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
 
             let primary_dialer = build_dialer(
@@ -2963,7 +3172,7 @@ impl WarpEndpoint {
             )
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-            match op(primary_dialer, self.api_override).await {
+            match op(primary_dialer, api_ovr_snap).await {
                 Ok(v) => return Ok(v),
                 Err(first_err) => {
                     log.warn(format!(
@@ -2987,7 +3196,7 @@ impl WarpEndpoint {
                             break;
                         }
                         let ob_dialer: Arc<dyn Dialer> = ob.clone();
-                        match op(ob_dialer, self.api_override).await {
+                        match op(ob_dialer, api_ovr_snap).await {
                             Ok(v) => {
                                 log.info(format!(
                                     "registered Cloudflare WARP device via fallback outbound {:?}",
@@ -3378,19 +3587,45 @@ impl WarpEndpoint {
         Ok(backend)
     }
 
-    async fn ensure_backend(&self, cancel: &CancelToken) -> io::Result<()> {
+    async fn ensure_backend(&self, caller_cancel: &CancelToken) -> io::Result<()> {
         if self.backend.read().is_some() {
             return Ok(());
         }
-        let _g = self.init_lock.lock().await;
+        if self.lifecycle_cancel.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "warp endpoint closed",
+            ));
+        }
+        let _g = tokio::select! {
+            _ = caller_cancel.cancelled() => {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            _ = self.lifecycle_cancel.cancelled() => {
+                return Err(io::Error::new(io::ErrorKind::NotConnected, "warp endpoint closed"));
+            }
+            guard = self.init_lock.lock() => guard,
+        };
         if self.backend.read().is_some() {
             return Ok(());
         }
 
+        // Run device registration & tunnel selection under the endpoint's own lifecycle token
+        // (`endpoint_warp.go` `w.current.done` parity) so one cancelled DNS/HTTP request never
+        // aborts an in-flight WARP startup for the rest of the box.
+        let session_cancel = self.lifecycle_cancel.child();
+        let cancel = &session_cancel;
+
+        self.starting.store(true, Ordering::Release);
         let log = self
             .ctx
             .logger
             .with_tag(format!("endpoint/warp[{}]", self.tag));
+
+        if !self.opts.dialer.detour.trim().is_empty() {
+            self.wait_for_detour_ready(&self.opts.dialer.detour, cancel)
+                .await;
+        }
 
         let build_res: io::Result<WarpActiveBackend> = match self.mode {
             WarpMode::Masque => self
@@ -3467,6 +3702,7 @@ impl WarpEndpoint {
             }
         };
 
+        self.starting.store(false, Ordering::Release);
         match build_res {
             Ok(active) => {
                 *self.backend.write() = Some(active);
@@ -3502,7 +3738,7 @@ impl Dialer for WarpEndpoint {
         match snapshot {
             Some((Some((d, has_v4, has_v6)), _)) => {
                 dial_l3_stream(
-                    Some(&self.ctx),
+                    self.l3_dns_ctx(),
                     &d,
                     has_v4,
                     has_v6,
@@ -3538,7 +3774,7 @@ impl Dialer for WarpEndpoint {
         match snapshot {
             Some((Some((d, has_v4, has_v6)), _)) => {
                 listen_l3_packet(
-                    Some(&self.ctx),
+                    self.l3_dns_ctx(),
                     &d,
                     has_v4,
                     has_v6,
@@ -3559,14 +3795,33 @@ impl Dialer for WarpEndpoint {
 
 #[async_trait]
 impl Lifecycle for WarpEndpoint {
-    async fn start_stage(&self, stage: StartStage, cancel: &CancelToken) -> io::Result<()> {
-        if stage == StartStage::PostStart && self.keep_idle.load(Ordering::Acquire) {
-            let _ = self.ensure_backend(cancel).await;
+    async fn start_stage(&self, stage: StartStage, _cancel: &CancelToken) -> io::Result<()> {
+        if stage == StartStage::PostStart
+            && !self.keep_idle.load(Ordering::Acquire)
+            && !self.bg_started.swap(true, Ordering::AcqRel)
+        {
+            if let Some(me) = self.self_weak.lock().as_ref().and_then(Weak::upgrade) {
+                let bg_cancel = self.lifecycle_cancel.child();
+                tokio::spawn(async move {
+                    let mut backoff = Duration::from_secs(1);
+                    while !bg_cancel.is_cancelled() {
+                        if me.ensure_backend(&bg_cancel).await.is_ok() {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = bg_cancel.cancelled() => break,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                    }
+                });
+            }
         }
         Ok(())
     }
 
     async fn close(&self) -> io::Result<()> {
+        self.lifecycle_cancel.cancel();
         let taken = self.backend.write().take();
         match taken {
             Some(WarpActiveBackend::WireGuard { dialer, .. }) => dialer.close().await,
@@ -3591,7 +3846,12 @@ impl Outbound for WarpEndpoint {
         &self.deps
     }
     fn status(&self) -> ProxyStatus {
-        self.tracker.status(self.backend.read().is_some())
+        let st = self.tracker.status(self.backend.read().is_some());
+        if st == ProxyStatus::Connecting && self.starting.load(Ordering::Acquire) {
+            ProxyStatus::Searching
+        } else {
+            st
+        }
     }
     fn status_error(&self) -> Option<String> {
         self.last_err.get()
@@ -6212,8 +6472,9 @@ mod warp_parity_tests {
                                             }
                                         }
                                     })
-                                } else if method == http::Method::PUT
-                                    && path.ends_with("/reg/dev-123/account")
+                                } else if (method == http::Method::POST
+                                    || method == http::Method::PUT)
+                                    && path == "/v0i1909051800/reg/dev-123/account"
                                 {
                                     lc.fetch_add(1, Ordering::Relaxed);
                                     assert_eq!(body_json["license"], "PLUS-KEY-999");
@@ -6222,7 +6483,7 @@ mod warp_parity_tests {
                                         "result": { "license": "PLUS-KEY-999" }
                                     })
                                 } else if method == http::Method::PATCH
-                                    && path.ends_with("/reg/dev-123")
+                                    && path == "/v0a4471/reg/dev-123"
                                 {
                                     pc.fetch_add(1, Ordering::Relaxed);
                                     assert_eq!(body_json["key_type"], "secp256r1");
@@ -6280,10 +6541,9 @@ mod warp_parity_tests {
         };
         opts.profile.license = "PLUS-KEY-999".into();
 
-        let mut ep1 =
+        let ep1 =
             WarpEndpoint::from_options("warp-reg-1".into(), &opts, &ctx).unwrap();
-        let ep1_mut = Arc::get_mut(&mut ep1).unwrap();
-        ep1_mut.api_override = Some(api_addr);
+        *ep1.api_override.lock() = Some(api_addr);
 
         let cancel = CancelToken::new();
         let wg_cfg = ep1.load_or_register_wg("awg", &cancel).await.unwrap();

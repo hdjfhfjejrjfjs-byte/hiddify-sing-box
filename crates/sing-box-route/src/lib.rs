@@ -675,6 +675,27 @@ impl BoxRouter {
         self.outbound_manager.default_outbound()
     }
 
+    fn outbound_supports_network(&self, ob: &Arc<dyn Outbound>, network: &str) -> bool {
+        if network.is_empty() {
+            return true;
+        }
+        let mut cur = Arc::clone(ob);
+        for _ in 0..8 {
+            if let Some(grp) = cur.as_group() {
+                let next = grp.now_selected();
+                if !next.is_empty() && next != cur.tag() {
+                    if let Some(next_ob) = self.lookup_outbound(&next) {
+                        cur = next_ob;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        let nets = cur.networks();
+        nets.is_empty() || nets.iter().any(|n| n.eq_ignore_ascii_case(network))
+    }
+
     fn unmap_destination_domain(&self, ctx: &mut InboundContext) {
         if ctx.udp_disable_domain_unmapping && ctx.network.eq_ignore_ascii_case("udp") {
             return;
@@ -908,6 +929,21 @@ impl BoxRouter {
                 Ok(upstream)
             }
             Err(first_err) => {
+                // If an active group switch interrupted this dial, immediately retry once on the
+                // newly selected node rather than misclassifying the outbound's IPv6 support or failing.
+                if first_err.kind() == io::ErrorKind::ConnectionAborted && !cancel.is_cancelled() {
+                    let mut retry_stream = outbound.dial_with_context(cancel, ctx).await?;
+                    if ctx.tls_fragment || ctx.tls_record_fragment {
+                        let frag = TLSFragmentOptions {
+                            enabled: true,
+                            ..Default::default()
+                        };
+                        if let Ok(chain) = FinalMaskChain::from_options(None, &frag) {
+                            retry_stream = chain.wrap_stream(retry_stream);
+                        }
+                    }
+                    return Ok(retry_stream);
+                }
                 if !ipv6_fallback {
                     return Err(first_err);
                 }
@@ -1246,6 +1282,10 @@ impl Router for BoxRouter {
                     .await
             }
             RouteDecision::Outbound(outbound) => {
+                if !self.outbound_supports_network(&outbound, &ctx.network) {
+                    let _ = conn.close().await;
+                    return Ok(());
+                }
                 ctx.outbound = outbound.tag().to_string();
                 let upstream_raw = outbound.listen_packet_with_context(&cancel, &ctx).await?;
                 let upstream =
@@ -1289,12 +1329,22 @@ impl Router for BoxRouter {
                 destination: None,
                 udp_timeout: None,
             },
-            RouteDecision::Outbound(ob) => PreMatchResult {
-                action: PreMatchAction::Flow,
-                outbound: Some(ob),
-                destination: tmp_ctx.destination.socket_addr(),
-                udp_timeout: tmp_ctx.udp_timeout,
-            },
+            RouteDecision::Outbound(ob) => {
+                if !self.outbound_supports_network(&ob, &tmp_ctx.network) {
+                    return PreMatchResult {
+                        action: PreMatchAction::Reject,
+                        outbound: None,
+                        destination: None,
+                        udp_timeout: None,
+                    };
+                }
+                PreMatchResult {
+                    action: PreMatchAction::Flow,
+                    outbound: Some(ob),
+                    destination: tmp_ctx.destination.socket_addr(),
+                    udp_timeout: tmp_ctx.udp_timeout,
+                }
+            }
         }
     }
 
@@ -1347,10 +1397,11 @@ async fn relay_udp_bidirectional(
 ) -> io::Result<()> {
     upstream.write_packet(first_packet, &first_dst).await?;
 
+    let relay_cancel = cancel.child();
     let in_r = Arc::clone(&inbound);
     let up_w = Arc::clone(&upstream);
-    let tok1 = cancel.child();
-    let up_task = tokio::spawn(async move {
+    let tok1 = relay_cancel.clone();
+    let mut up_task = tokio::spawn(async move {
         let mut buf = PacketBuf::with_size(65535);
         loop {
             buf.reset();
@@ -1370,8 +1421,8 @@ async fn relay_udp_bidirectional(
 
     let up_r = Arc::clone(&upstream);
     let in_w = Arc::clone(&inbound);
-    let tok2 = cancel.child();
-    let down_task = tokio::spawn(async move {
+    let tok2 = relay_cancel.clone();
+    let mut down_task = tokio::spawn(async move {
         let mut buf = PacketBuf::with_size(65535);
         loop {
             buf.reset();
@@ -1390,9 +1441,12 @@ async fn relay_udp_bidirectional(
     });
 
     tokio::select! {
-        _ = up_task => {}
-        _ = down_task => {}
+        _ = &mut up_task => {}
+        _ = &mut down_task => {}
     }
+    relay_cancel.cancel();
+    up_task.abort();
+    down_task.abort();
     let _ = upstream.close().await;
     let _ = inbound.close().await;
     Ok(())
@@ -1404,6 +1458,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use parking_lot::Mutex;
+    use sing::Dialer;
     use sing_box_common::adapter::SimpleOutboundRegistry;
     use sing_box_common::log::{LogLevel, ObservableLogFactory};
     use sing_box_dns::{DnsMessage, QTYPE_A};
@@ -1428,6 +1483,17 @@ mod tests {
                 tag: tag.into(),
                 networks: vec!["tcp".into(), "udp".into()],
                 fail_ipv6,
+                dialed_addrs: Mutex::new(Vec::new()),
+                echo_payload: b"PONG".to_vec(),
+                dial_count: AtomicUsize::new(0),
+            })
+        }
+
+        fn tcp_only(tag: &str) -> Arc<Self> {
+            Arc::new(Self {
+                tag: tag.into(),
+                networks: vec!["tcp".into()],
+                fail_ipv6: false,
                 dialed_addrs: Mutex::new(Vec::new()),
                 echo_payload: b"PONG".to_vec(),
                 dial_count: AtomicUsize::new(0),
@@ -1761,5 +1827,58 @@ mod tests {
         assert_eq!(v2_stats.get("inbound>>>in-mixed>>>traffic>>>uplink"), Some(&11));
         assert_eq!(v2_stats.get("outbound>>>proxy-a>>>traffic>>>downlink"), Some(&4));
         assert_eq!(v2_stats.get("user>>>alice>>>traffic>>>uplink"), Some(&11));
+    }
+
+    #[test]
+    fn test_pre_match_rejects_udp_on_tcp_only_outbound() {
+        let log_fac = ObservableLogFactory::new_in_memory(LogLevel::Warn);
+        let dns_opts: DNSOptions = serde_json::from_str(r#"{"servers":[{"type":"local","tag":"local"}]}"#).unwrap();
+        let dns_router =
+            DnsRouter::from_options(&dns_opts, None, None, log_fac.logger("dns")).unwrap();
+
+        let ob_reg = Arc::new(SimpleOutboundRegistry::new());
+        ob_reg.register(MockOutbound::tcp_only("psiphon-tcp-only"));
+        ob_reg.register(MockOutbound::new("direct", false));
+
+        let route_opts: RouteOptions = serde_json::from_str(
+            r#"{
+                "rules": [
+                    { "protocol": ["dns"], "action": "hijack-dns" }
+                ],
+                "final": "psiphon-tcp-only"
+            }"#,
+        )
+        .unwrap();
+        let router = BoxRouter::from_options(
+            &route_opts,
+            ob_reg,
+            None,
+            dns_router,
+            None,
+            log_fac.logger("route"),
+        )
+        .unwrap();
+
+        // QUIC / UDP 443 to TCP-only Psiphon outbound must immediately return Reject so TUN sends ICMP Unreachable.
+        let udp_pm = router.pre_match(
+            &InboundContext {
+                network: "udp".into(),
+                destination: Socksaddr::parse("142.250.190.46:443"),
+                ..Default::default()
+            },
+            b"\xc0\x00\x00\x00\x01",
+        );
+        assert_eq!(udp_pm.action, PreMatchAction::Reject);
+
+        // TCP 443 to TCP-only Psiphon outbound still flows normally.
+        let tcp_pm = router.pre_match(
+            &InboundContext {
+                network: "tcp".into(),
+                destination: Socksaddr::parse("142.250.190.46:443"),
+                ..Default::default()
+            },
+            &[],
+        );
+        assert_eq!(tcp_pm.action, PreMatchAction::Flow);
     }
 }

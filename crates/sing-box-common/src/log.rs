@@ -144,6 +144,12 @@ impl ObservableLogFactory {
         let (file, write_stderr) = if opts.disabled {
             (None, false)
         } else if !opts.output.is_empty() && opts.output != "stdout" && opts.output != "stderr" {
+            if let Some(parent) = std::path::Path::new(&opts.output)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
             let f = OpenOptions::new()
                 .create(true)
                 .append(true)

@@ -210,7 +210,15 @@ impl DnsClient {
 
         let resp_wire = tokio::select! {
             _ = cancel.cancelled() => return Err(io::Error::new(io::ErrorKind::Interrupted, "DNS cancelled")),
-            r = tokio::time::timeout(timeout, transport.exchange(cancel, &wire_bytes)) => {
+            r = tokio::time::timeout(timeout, async {
+                match transport.exchange(cancel, &wire_bytes).await {
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && !cancel.is_cancelled() => {
+                        // A proxy group switch aborted the in-flight DNS socket: retry immediately on the new node.
+                        transport.exchange(cancel, &wire_bytes).await
+                    }
+                    other => other,
+                }
+            }) => {
                 r.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS exchange timeout"))??
             }
         };
@@ -943,7 +951,12 @@ impl DnsRouter {
                             evaluated.insert(action.tag.clone(), resp);
                         }
                         Err(e) => {
-                            if action.route.options.bypass_if_failed {
+                            let switch_or_cancel = cancel.is_cancelled()
+                                || matches!(
+                                    e.kind(),
+                                    io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+                                );
+                            if action.route.options.bypass_if_failed && !switch_or_cancel {
                                 self.logger.debug(format!(
                                     "DNS evaluate rule server {:?} failed with bypass_if_failed: {e}",
                                     action.route.server
@@ -999,7 +1012,12 @@ impl DnsRouter {
                             return Ok(resp);
                         }
                         Err(e) => {
-                            if action.route.options.bypass_if_failed {
+                            let switch_or_cancel = cancel.is_cancelled()
+                                || matches!(
+                                    e.kind(),
+                                    io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+                                );
+                            if action.route.options.bypass_if_failed && !switch_or_cancel {
                                 self.logger.debug(format!(
                                     "DNS route server {:?} failed with bypass_if_failed: {e}",
                                     action.route.server

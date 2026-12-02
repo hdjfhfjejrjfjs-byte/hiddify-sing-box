@@ -336,6 +336,15 @@ pub trait OutboundGroup: Outbound {
         false
     }
     fn set_interrupt_external(&self, _interrupt: bool) {}
+    /// Returns `true` when this group spreads connections across members (`round-robin`, `random`,
+    /// `consistent-hashing`, `sticky-sessions`) rather than pinning a single active target (`connectedVia == ""` parity).
+    fn is_spreading_balancer(&self) -> bool {
+        false
+    }
+    /// Returns the balancer strategy wire name (`"lowest-delay"`, `"round-robin"`, ...) when this group is a balancer.
+    fn balancer_strategy_name(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Endpoint contract (`adapter.Endpoint` — acts as both an `Inbound` packet source and an `Outbound`).
