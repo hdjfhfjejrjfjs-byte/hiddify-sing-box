@@ -2,7 +2,6 @@
 //! wrappers (`HInvalidOutbound`, `HInvalidEndpoint`, `HLazyOutbound`, `HLazyEndpoint`).
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -14,7 +13,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
 use rand::Rng;
-use sing::{ArcPacketConn, AsyncPacketConn, AsyncStream, BoxStream, CancelToken, Dialer, PacketBuf, Socksaddr};
+use sing::{
+    ArcPacketConn, AsyncPacketConn, AsyncStream, BoxStream, CancelToken, Dialer, PacketBuf,
+    SocksHost, Socksaddr,
+};
 use sing_box_common::adapter::{
     Endpoint, InboundContext, Lifecycle, Outbound, OutboundGroup, OutboundManager, ProxyStatus,
     StartStage,
@@ -948,7 +950,90 @@ pub struct BalancerOutbound {
     monitoring: Arc<MonitoringHub>,
 }
 
+const DEFAULT_CONSISTENT_HASH_MAX_RETRY: usize = 3;
+const FNV1A_64_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV1A_64_PRIME: u64 = 0x00000100000001b3;
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = FNV1A_64_OFFSET;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+    }
+    hash
+}
+
+fn jump_hash(mut key: u64, buckets: i32) -> usize {
+    if buckets <= 1 {
+        return 0;
+    }
+    let mut b: i64 = -1;
+    let mut j: i64 = 0;
+    while j < buckets as i64 {
+        b = j;
+        key = key.wrapping_mul(2862933555777941757).wrapping_add(1);
+        j = ((b + 1) as f64 * (((1i64 << 31) as f64) / (((key >> 33) + 1) as f64))) as i64;
+    }
+    b.max(0) as usize
+}
+
+fn registrable_domain(host: &str) -> &str {
+    let trimmed = host.trim_end_matches('.');
+    let labels: Vec<&str> = trimmed.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() <= 2 {
+        return trimmed;
+    }
+    let sld = labels[labels.len() - 2];
+    let tld = labels[labels.len() - 1];
+    let two_part_suffix = matches!(
+        (sld, tld),
+        ("co" | "org" | "ac" | "gov" | "net" | "edu", "uk" | "jp" | "kr" | "in" | "ir" | "za" | "nz" | "il")
+            | ("com" | "net" | "org" | "edu" | "gov", "au" | "cn" | "br" | "hk" | "tw" | "sg" | "tr" | "mx" | "ar")
+    );
+    let keep = if two_part_suffix && labels.len() >= 3 { 3 } else { 2 };
+    let tail_len: usize = labels[labels.len() - keep..]
+        .iter()
+        .map(|l| l.len())
+        .sum::<usize>()
+        + (keep - 1);
+    &trimmed[trimmed.len() - tail_len..]
+}
+
+/// Extracts the destination site key for `consistent-hashing` (`balancer/common.go:getKey` parity).
+fn consistent_hash_site_key(ctx: Option<&InboundContext>, dest: &Socksaddr) -> String {
+    let raw_host = match &dest.host {
+        SocksHost::Fqdn(fqdn) if !fqdn.is_empty() => fqdn.as_str(),
+        _ => ctx.map(|c| c.domain.as_str()).unwrap_or(""),
+    };
+    if !raw_host.is_empty() {
+        if raw_host.parse::<IpAddr>().is_ok() {
+            return raw_host.to_string();
+        }
+        let lower = raw_host.trim_end_matches('.').to_ascii_lowercase();
+        if !lower.is_empty() {
+            return registrable_domain(&lower).to_string();
+        }
+    }
+    if let Some(c) = ctx {
+        if let Some(first_ip) = c.destination_addresses.first() {
+            return first_ip.to_string();
+        }
+    }
+    dest.ip().map(|ip| ip.to_string()).unwrap_or_default()
+}
+
 impl BalancerOutbound {
+    fn resolve_max_retry(strategy: BalancerStrategy, raw_max_retry: i32) -> usize {
+        if raw_max_retry <= 0 {
+            match strategy {
+                BalancerStrategy::ConsistentHashing => DEFAULT_CONSISTENT_HASH_MAX_RETRY,
+                _ => 2,
+            }
+        } else {
+            raw_max_retry as usize
+        }
+    }
+
     pub fn from_options(
         tag: String,
         opts: &BalancerOutboundOptions,
@@ -959,11 +1044,7 @@ impl BalancerOutbound {
         }
         let strategy = BalancerStrategy::parse(&opts.strategy);
         let ttl = opts.ttl.as_duration().unwrap_or(Duration::from_secs(600));
-        let max_retry = if opts.max_retry <= 0 {
-            2
-        } else {
-            opts.max_retry as usize
-        };
+        let max_retry = Self::resolve_max_retry(strategy, opts.max_retry);
         let pool_size = if opts.pool <= 0 {
             opts.outbounds.len()
         } else {
@@ -1107,33 +1188,40 @@ impl BalancerOutbound {
     }
 
     fn hash_ctx(&self, ctx: Option<&InboundContext>, dest: &Socksaddr) -> u64 {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut buf = String::new();
         if let Some(c) = ctx {
             if self.sticky_fields.is_empty() {
-                c.source.ip().hash(&mut hasher);
-                c.effective_domain().hash(&mut hasher);
-                dest.host_str().hash(&mut hasher);
+                buf.push_str(&c.source.ip().map(|ip| ip.to_string()).unwrap_or_default());
+                buf.push('\0');
+                buf.push_str(c.effective_domain());
+                buf.push('\0');
+                buf.push_str(&dest.host_str());
             } else {
                 for f in &self.sticky_fields {
                     match f.as_str() {
-                        "inbound" => c.inbound.hash(&mut hasher),
-                        "source" | "src_ip" => c.source.ip().hash(&mut hasher),
-                        "destination" | "dst" => dest.to_string().hash(&mut hasher),
-                        "domain" => c.effective_domain().hash(&mut hasher),
-                        "user" => c.user.hash(&mut hasher),
-                        "process" => {
-                            if let Some(ref p) = c.process_info {
-                                p.process_name.hash(&mut hasher);
+                        "inbound" => buf.push_str(&c.inbound),
+                        "source" | "src_ip" | "source_ip" => {
+                            if let Some(ip) = c.source.ip() {
+                                buf.push_str(&ip.to_string());
                             }
                         }
-                        _ => f.hash(&mut hasher),
+                        "destination" | "dst" => buf.push_str(&dest.to_string()),
+                        "domain" => buf.push_str(c.effective_domain()),
+                        "user" => buf.push_str(&c.user),
+                        "process" => {
+                            if let Some(ref p) = c.process_info {
+                                buf.push_str(&p.process_name);
+                            }
+                        }
+                        _ => buf.push_str(f),
                     }
+                    buf.push('\0');
                 }
             }
         } else {
-            dest.to_string().hash(&mut hasher);
+            buf.push_str(&dest.to_string());
         }
-        hasher.finish()
+        fnv1a_64(buf.as_bytes())
     }
 
     fn pick_ordered(&self, ctx: Option<&InboundContext>, dest: &Socksaddr) -> Vec<String> {
@@ -1141,6 +1229,29 @@ impl BalancerOutbound {
         let pool = self.candidate_pool();
         if pool.is_empty() {
             return self.members.clone();
+        }
+        if self.strategy == BalancerStrategy::ConsistentHashing {
+            let buckets = self.members.len() as i32;
+            let mut key = fnv1a_64(consistent_hash_site_key(ctx, dest).as_bytes());
+            let mut ordered = Vec::with_capacity(pool.len());
+            for _ in 0..self.max_retry {
+                let idx = jump_hash(key, buckets);
+                key = key.wrapping_add(1);
+                let candidate = &self.members[idx];
+                if pool.iter().any(|t| t == candidate) && !ordered.iter().any(|t| t == candidate) {
+                    ordered.push(candidate.clone());
+                }
+            }
+            for item in &pool {
+                if !ordered.iter().any(|t| t == item) {
+                    ordered.push(item.clone());
+                }
+            }
+            if ordered.is_empty() {
+                let fallback_idx = jump_hash(key, buckets);
+                ordered.push(self.members[fallback_idx].clone());
+            }
+            return ordered;
         }
         let primary_idx = match self.strategy {
             BalancerStrategy::LowestDelay => {
@@ -1150,9 +1261,7 @@ impl BalancerOutbound {
             BalancerStrategy::RoundRobin => {
                 self.rr_cursor.fetch_add(1, Ordering::Relaxed) % pool.len()
             }
-            BalancerStrategy::ConsistentHashing => {
-                (self.hash_ctx(ctx, dest) as usize) % pool.len()
-            }
+            BalancerStrategy::ConsistentHashing => unreachable!(),
             BalancerStrategy::StickySessions => {
                 let key = self.hash_ctx(ctx, dest);
                 let now = Instant::now();
@@ -2097,5 +2206,166 @@ mod tests {
             .expect("in-flight dial must abort immediately on switch")
             .unwrap();
         assert_eq!(outcome.err().unwrap().kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    struct StubOutbound {
+        tag: String,
+        networks: Vec<String>,
+    }
+
+    impl StubOutbound {
+        fn new(tag: &str) -> Arc<Self> {
+            Arc::new(Self {
+                tag: tag.to_string(),
+                networks: default_group_networks(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Dialer for StubOutbound {
+        async fn dial_stream(&self, _cancel: &CancelToken, _dest: &Socksaddr) -> io::Result<BoxStream> {
+            let (a, _b) = tokio::io::duplex(64);
+            Ok(Box::new(a))
+        }
+
+        async fn listen_packet(
+            &self,
+            _cancel: &CancelToken,
+            _dest: &Socksaddr,
+        ) -> io::Result<ArcPacketConn> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+        }
+    }
+
+    #[async_trait]
+    impl Lifecycle for StubOutbound {}
+
+    #[async_trait]
+    impl Outbound for StubOutbound {
+        fn outbound_type(&self) -> &str {
+            "stub"
+        }
+
+        fn tag(&self) -> &str {
+            &self.tag
+        }
+
+        fn networks(&self) -> &[String] {
+            &self.networks
+        }
+    }
+
+    fn make_tested_consistent_hash_balancer(
+        max_retry: i32,
+    ) -> (BalancerOutbound, Arc<MonitoringHub>) {
+        let registry = Arc::new(sing_box_common::adapter::SimpleOutboundRegistry::new());
+        for t in ["a", "b", "c"] {
+            registry.register(StubOutbound::new(t));
+        }
+        let monitoring = MonitoringHub::new(None, false);
+        for (t, delay_ms) in [("a", 100u16), ("b", 110u16), ("c", 120u16)] {
+            monitoring.record_history(
+                t,
+                sing_box_common::monitoring::URLTestHistory {
+                    timestamp_unix_ms: 1_000,
+                    delay_ms,
+                    ..Default::default()
+                },
+            );
+        }
+        let strategy = BalancerStrategy::ConsistentHashing;
+        let balancer = BalancerOutbound {
+            tag: "bal".to_string(),
+            networks: default_group_networks(),
+            members: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            strategy,
+            tolerance: 0,
+            tolerance_ratio: 0.0,
+            delay_acceptable_ratio: 2.0,
+            ttl: Duration::from_secs(600),
+            max_retry: BalancerOutbound::resolve_max_retry(strategy, max_retry),
+            pool_size: 3,
+            sticky_fields: Vec::new(),
+            interrupt_exist: false,
+            interrupt_external: AtomicBool::new(false),
+            interrupt_group: InterruptGroup::new(),
+            rr_cursor: AtomicUsize::new(0),
+            sticky_map: Mutex::new(HashMap::new()),
+            shown_member: RwLock::new(String::new()),
+            outbound_manager: registry,
+            monitoring: Arc::clone(&monitoring),
+        };
+        (balancer, monitoring)
+    }
+
+    fn sample_hash_sites() -> Vec<(InboundContext, Socksaddr)> {
+        (0..100)
+            .map(|i| {
+                let domain = format!("site{i}.example");
+                let dest = Socksaddr::from_host_port(&domain, 443);
+                let ctx = InboundContext {
+                    domain,
+                    destination: dest.clone(),
+                    ..Default::default()
+                };
+                (ctx, dest)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_consistent_hashing_spreads_sites() {
+        let (balancer, _) = make_tested_consistent_hash_balancer(0);
+        assert_eq!(balancer.max_retry, 3);
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for (ctx, dest) in sample_hash_sites() {
+            let picked = balancer.pick_ordered(Some(&ctx), &dest);
+            *counts.entry(picked[0].clone()).or_insert(0) += 1;
+        }
+        assert_eq!(counts.len(), 3, "sites per member: {counts:?}");
+    }
+
+    #[test]
+    fn test_consistent_hashing_stable_across_reconnects() {
+        let (first, _) = make_tested_consistent_hash_balancer(3);
+        let (second, _) = make_tested_consistent_hash_balancer(3);
+        let mut moved = 0usize;
+        for (ctx, dest) in sample_hash_sites() {
+            if first.pick_ordered(Some(&ctx), &dest)[0] != second.pick_ordered(Some(&ctx), &dest)[0]
+            {
+                moved += 1;
+            }
+        }
+        assert_eq!(moved, 0, "sites moved across reconnect");
+    }
+
+    #[test]
+    fn test_consistent_hashing_member_down() {
+        let (balancer, monitoring) = make_tested_consistent_hash_balancer(0);
+        let sites = sample_hash_sites();
+        let mut before = HashMap::new();
+        for (ctx, dest) in &sites {
+            before.insert(
+                ctx.domain.clone(),
+                balancer.pick_ordered(Some(ctx), dest)[0].clone(),
+            );
+        }
+        monitoring.record_history(
+            "b",
+            sing_box_common::monitoring::URLTestHistory {
+                timestamp_unix_ms: 2_000,
+                delay_ms: sing_box_common::monitoring::TIMEOUT_DELAY,
+                error: Some("timeout".to_string()),
+                ..Default::default()
+            },
+        );
+        for (ctx, dest) in &sites {
+            let tag = &balancer.pick_ordered(Some(ctx), dest)[0];
+            assert_ne!(tag, "b", "dead member selected for {}", ctx.domain);
+            if before[&ctx.domain] != "b" {
+                assert_eq!(&before[&ctx.domain], tag, "healthy site moved for {}", ctx.domain);
+            }
+        }
     }
 }

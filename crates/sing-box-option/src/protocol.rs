@@ -2509,6 +2509,7 @@ pub struct BalancerOutboundOptions {
     pub delay_acceptable_ratio: f64,
     #[serde(default, skip_serializing_if = "GoDuration::is_zero")]
     pub ttl: GoDuration,
+    /// `consistent-hashing` and `sticky-sessions`: buckets to try before a full search; `consistent-hashing`'s 0 is 3.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub max_retry: i32,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
