@@ -82,7 +82,7 @@ dependencies = [
 [[package]]
 name = "amneziawg-rs"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/amneziawg-go.git?branch=v5#3058760a6a848d56f6eb1aaf2123de12841304b7"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/amneziawg-go.git?branch=v5#56426abc903f2255fddb9d8996d55be0bb381f62"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -599,7 +599,7 @@ dependencies = [
 [[package]]
 name = "bine"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/bine.git?branch=master#2dbf1edba60e011f3cc9bc033d85412d2e0394f4"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/bine.git?branch=master#1024eb30173f8dd722b2ea1d245b763bcb4f1b0d"
 dependencies = [
  "arti-client",
  "async-trait",
@@ -1103,7 +1103,7 @@ checksum = "2ebdda89edc534bf8d5dd2857562633b6495557e5846552ade994b99ed13c36a"
 [[package]]
 name = "connect-ip"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/connect-ip-go.git?branch=master#028e6f4b8d8b05b3e291361a95da4771d4659541"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/connect-ip-go.git?branch=master#a3797f021b2ffa1a870636a2db8b0dbf7ef73af4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1730,7 +1730,7 @@ dependencies = [
 [[package]]
 name = "dnscrypt"
 version = "2.4.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/dnscrypt.git?branch=hiddify#dd8fef7f5c30380dbcf2d08832637bf38d2daf2b"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/dnscrypt.git?branch=hiddify#7246fa0bc20febe5fb44d39d634949067407474a"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2431,7 +2431,7 @@ dependencies = [
 [[package]]
 name = "goose-relay"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/GooseRelayVPN.git?branch=main#9dbf6143b9013453b86b4344761c2f40e6abef71"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/GooseRelayVPN.git?branch=main#e22bbca57705a5f8720bd3fe1ff28be894332500"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -2543,7 +2543,7 @@ dependencies = [
 [[package]]
 name = "headless-client"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/headless-client.git?branch=main#988677340d7e00abe7a70e4c5ad0efb16f55881f"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/headless-client.git?branch=main#25172fbdc1b963bb519797d5e007862c7ad7f2a0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2709,7 +2709,7 @@ dependencies = [
 [[package]]
 name = "hmrd-multi-resolver-dns"
 version = "0.2.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/hmrd_multi_resolver_dns.git?branch=main#c5fbb5abe2b063e92f186965f61122d3fc3a4e6e"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/hmrd_multi_resolver_dns.git?branch=main#a56361936d8bc8b6ce8698550e1dc818f6c35d00"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3440,7 +3440,7 @@ dependencies = [
 [[package]]
 name = "masterdnsvpn"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/MasterDnsVPN.git?branch=hiddify#e77501d2a18d634e9058dfa1a55c10525a9b7b60"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/MasterDnsVPN.git?branch=hiddify#6ce4aa73aa1f2ca0546c5957b3a6551a9ae6cfa4"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -3510,7 +3510,7 @@ dependencies = [
 [[package]]
 name = "mieru"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/mieru.git?branch=main#00ba04ef85f53ae7038a832be5abbb2fb356a317"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/mieru.git?branch=main#010df9448d3e6c16336c53a90d17485b8db7bfb8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3566,7 +3566,7 @@ dependencies = [
 [[package]]
 name = "mirage"
 version = "0.2.1"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/mirage.git?branch=hiddify#73f7ba6219789ca32518696f233a0da8f37199ca"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/mirage.git?branch=hiddify#763ed54dca267b1899ff4d4ef3182535e28b7a4f"
 dependencies = [
  "sing",
  "thiserror 2.0.21",
@@ -4352,7 +4352,7 @@ dependencies = [
 [[package]]
 name = "psiphon-tunnel-core"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/psiphon-tunnel-core.git?branch=shirokhorshid#c38013345d19c2863fe1d60178d091b0948787e8"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/psiphon-tunnel-core.git?branch=shirokhorshid#356fd3b4444c253faf378183d7b967cacca7654c"
 dependencies = [
  "aes 0.8.4",
  "async-trait",
@@ -5010,7 +5010,7 @@ dependencies = [
 [[package]]
 name = "russh"
 version = "0.49.2"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/psiphon-tunnel-core.git?branch=shirokhorshid#c38013345d19c2863fe1d60178d091b0948787e8"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/psiphon-tunnel-core.git?branch=shirokhorshid#356fd3b4444c253faf378183d7b967cacca7654c"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -5710,7 +5710,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 [[package]]
 name = "sing"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#6caa633437c0ef4d09ad18273fd1ced68fb2015a"
 dependencies = [
  "sing-control",
  "sing-core",
@@ -5726,7 +5726,7 @@ dependencies = [
 [[package]]
 name = "sing-anytls"
 version = "0.2.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-anytls.git?branch=main#e2488bd28de1a379be5cff16045530697540fa98"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-anytls.git?branch=main#749d3e0ca4ce6d4457dd74430bca55e40447cdba"
 dependencies = [
  "async-trait",
  "hex",
@@ -6000,7 +6000,7 @@ dependencies = [
 [[package]]
 name = "sing-cloudflared"
 version = "0.1.4"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-cloudflared.git?branch=main#64db276f7e83731e0115be1a8dd396ebcc28d3f9"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-cloudflared.git?branch=main#250b759f136cf587c972a44cf1d1ea37ab4d4c63"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6042,7 +6042,7 @@ dependencies = [
 [[package]]
 name = "sing-control"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#6caa633437c0ef4d09ad18273fd1ced68fb2015a"
 dependencies = [
  "async-trait",
  "libc",
@@ -6056,7 +6056,7 @@ dependencies = [
 [[package]]
 name = "sing-core"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#6caa633437c0ef4d09ad18273fd1ced68fb2015a"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -6075,7 +6075,7 @@ dependencies = [
 [[package]]
 name = "sing-domain"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#6caa633437c0ef4d09ad18273fd1ced68fb2015a"
 dependencies = [
  "sing-core",
 ]
@@ -6083,7 +6083,7 @@ dependencies = [
 [[package]]
 name = "sing-http-proxy"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#6caa633437c0ef4d09ad18273fd1ced68fb2015a"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6095,7 +6095,7 @@ dependencies = [
 [[package]]
 name = "sing-io"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#6caa633437c0ef4d09ad18273fd1ced68fb2015a"
 dependencies = [
  "async-trait",
  "parking_lot",
@@ -6106,7 +6106,7 @@ dependencies = [
 [[package]]
 name = "sing-mux"
 version = "0.3.10"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-mux.git?branch=v5#ed8b7c55f8b4694e65f02540249cb2ceefb6c4bb"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-mux.git?branch=v5#a44e0b0f1397fb5b5cabea30ca953425f7dbfc1f"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6122,7 +6122,7 @@ dependencies = [
 [[package]]
 name = "sing-ntp"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#6caa633437c0ef4d09ad18273fd1ced68fb2015a"
 dependencies = [
  "parking_lot",
  "rand 0.8.8",
@@ -6134,7 +6134,7 @@ dependencies = [
 [[package]]
 name = "sing-openconnect"
 version = "0.2.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-openconnect.git?branch=dev#126618bd6c9c17c18b0d5d16dff5a1f3964f9b42"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-openconnect.git?branch=dev#2351d6d9bb2ba6354d7f15dd331ed4a55ca5e414"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -6183,7 +6183,7 @@ dependencies = [
 [[package]]
 name = "sing-openvpn"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-openvpn.git?branch=main#d8414c75c0c3f062b9df28d8f44dbd5d0385a972"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-openvpn.git?branch=main#11605403c11a20ae17a25fa96d511d58e6fbe499"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -6227,7 +6227,7 @@ dependencies = [
 [[package]]
 name = "sing-quic"
 version = "0.8.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-quic.git?branch=dev#b0f73fdf3d594f192371e7b7d1b036c157fb3c2b"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-quic.git?branch=dev#482894ac9ab2837abaade4f949040a4416ab03a8"
 dependencies = [
  "async-trait",
  "blake2",
@@ -6252,7 +6252,7 @@ dependencies = [
 [[package]]
 name = "sing-shadowsocks"
 version = "0.3.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-shadowsocks.git?branch=dev#6f01881f953acf00cda756b93d48b230d95de6eb"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-shadowsocks.git?branch=dev#81b7919b98a29e04ab929145bffcefb73db7cfc6"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -6275,7 +6275,7 @@ dependencies = [
 [[package]]
 name = "sing-shadowtls"
 version = "0.2.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-shadowtls.git?branch=dev#2d8395edda867fc9acda949c1464f7bca53a84a6"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-shadowtls.git?branch=dev#d76f2f0acc35c17a592ad5895fe81883ecf94405"
 dependencies = [
  "async-trait",
  "hmac 0.12.1",
@@ -6296,7 +6296,7 @@ dependencies = [
 [[package]]
 name = "sing-snell"
 version = "0.2.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-snell.git?branch=main#79d60b364b069173ee9e88e122bb5c295fcb7bb4"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-snell.git?branch=main#d49a9951737e4afc32640b50c431578c1db4d596"
 dependencies = [
  "argon2",
  "async-trait",
@@ -6312,7 +6312,7 @@ dependencies = [
 [[package]]
 name = "sing-socks"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#6caa633437c0ef4d09ad18273fd1ced68fb2015a"
 dependencies = [
  "async-trait",
  "sing-core",
@@ -6323,7 +6323,7 @@ dependencies = [
 [[package]]
 name = "sing-tls"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#6caa633437c0ef4d09ad18273fd1ced68fb2015a"
 dependencies = [
  "async-trait",
  "rama-boring",
@@ -6342,7 +6342,7 @@ dependencies = [
 [[package]]
 name = "sing-trusttunnel"
 version = "0.4.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-trusttunnel.git?branch=dev#1097041e0ce1cd772cf3499912827eadb4c165ca"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-trusttunnel.git?branch=dev#9d12ba31d78e243b8bbe1c3a0daba6a66264274f"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6362,7 +6362,7 @@ dependencies = [
 [[package]]
 name = "sing-tun"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6384,7 +6384,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-core"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
 dependencies = [
  "arc-swap",
  "bitflags 2.13.2",
@@ -6399,7 +6399,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-device"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -6416,7 +6416,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-flow"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
 dependencies = [
  "arc-swap",
  "bitflags 2.13.2",
@@ -6432,7 +6432,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-monitor"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
 dependencies = [
  "arc-swap",
  "libc",
@@ -6444,7 +6444,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-ping"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
 dependencies = [
  "bytes",
  "libc",
@@ -6458,7 +6458,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-proto"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
 dependencies = [
  "bitflags 2.13.2",
  "thiserror 2.0.21",
@@ -6467,7 +6467,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-redirect"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
 dependencies = [
  "bitflags 2.13.2",
  "futures-io",
@@ -6483,7 +6483,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-stack"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#740dda279f1479ef06cb46b06913694e0f155677"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
 dependencies = [
  "arc-swap",
  "bitflags 2.13.2",
@@ -6501,7 +6501,7 @@ dependencies = [
 [[package]]
 name = "sing-uot"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#6caa633437c0ef4d09ad18273fd1ced68fb2015a"
 dependencies = [
  "async-trait",
  "sing-core",
@@ -6512,7 +6512,7 @@ dependencies = [
 [[package]]
 name = "sing-usbip"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-usbip.git?branch=main#b6a538a883afcc1105027090142fc3902f565880"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-usbip.git?branch=main#d4978fac32fe6da85b8a80a05710a75ff3c3df93"
 dependencies = [
  "async-trait",
  "parking_lot",
@@ -6527,7 +6527,7 @@ dependencies = [
 [[package]]
 name = "sing-vmess"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-vmess.git?branch=dev#0f5fcf7d65fe51d0c0d3c3731833380701657923"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-vmess.git?branch=dev#a2e9d6dde479be2a43ef7b6f7a4e215c13343834"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -6623,7 +6623,7 @@ dependencies = [
 [[package]]
 name = "soar"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/soar.git?branch=hiddify#4e91d5326fe210bb22216e903084e2e659619b05"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/soar.git?branch=hiddify#8874a7c8e446c29dfc41e72f50e4c3eaf0e923df"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6972,7 +6972,7 @@ dependencies = [
 [[package]]
 name = "tailscale"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/tailscale.git?branch=dev#4e5bf475b3fa09183b2792df0becc3cb872a054b"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/tailscale.git?branch=dev#e31a3be65d822f9d872aec53c35d325be9995a5e"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -8605,7 +8605,7 @@ dependencies = [
 [[package]]
 name = "vaydns"
 version = "0.2.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/vaydns.git?branch=multidns#294892e49a078b819d83dbfe899fcd9ef31c2af1"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/vaydns.git?branch=multidns#dfc76c073fa2022030fda334966d6ab76ce5af1f"
 dependencies = [
  "async-trait",
  "bytes",
@@ -9297,7 +9297,7 @@ dependencies = [
 [[package]]
 name = "wireguard-rs"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/wireguard-go.git?branch=v5#4a25abcdcbd731fa38be89dcf611ebed2dd4e8b9"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/wireguard-go.git?branch=v5#5ec87950ff830aa23ec826f188061f1aacac97b9"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
