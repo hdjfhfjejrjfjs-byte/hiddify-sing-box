@@ -33,3 +33,6 @@ AGENTS.md
 /target/
 /rust/target/
 /rust_tests/target/
+
+# Standardized OS & build hygiene
+._*
