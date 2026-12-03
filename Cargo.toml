@@ -27,8 +27,6 @@ exclude = [
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/hdjfhfjejrjfjs-byte/hiddify-sing-box"
-rust-version = "1.80"
 
 [workspace.dependencies]
 # Internal Hiddify & sing-box crates
@@ -47,7 +45,6 @@ sing-box-route = { path = "crates/sing-box-route" }
 sing-box-transport = { path = "crates/sing-box-transport" }
 sing-box-protocol = { path = "crates/sing-box-protocol" }
 sing-box = { path = "crates/sing-box" }
-libbox = { path = "crates/libbox" }
 
 # Pure-Rust remote hdjfhfjejrjfjs-byte/* ecosystem crates
 sing = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing.git", branch = "v5" }
@@ -98,10 +95,7 @@ hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "client", "client-legacy", "server", "http1", "http2"] }
 ipnet = { version = "2.10", features = ["serde"] }
 parking_lot = "0.12"
-prost = "0.13"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rama-boring = "0.9"
-rama-boring-tokio = "0.9"
 rand = "0.8"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 redb = "2.4"
@@ -118,8 +112,6 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite = "0.26"
-tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
-tonic = "0.12"
 url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 webpki-roots = "0.26"
