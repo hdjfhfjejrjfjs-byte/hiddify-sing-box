@@ -1587,7 +1587,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17933e749f2502cfcd1c27519292fbbea22e8fc64ce680e863f855e8cd8cce23"
 dependencies = [
  "heck",
- "indexmap 2.14.2",
+ "indexmap 1.9.3",
  "itertools 0.15.0",
  "proc-macro-crate",
  "proc-macro2",
@@ -1713,7 +1713,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2008,7 +2008,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3510,7 +3510,7 @@ dependencies = [
 [[package]]
 name = "mieru"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/mieru.git?branch=main#010df9448d3e6c16336c53a90d17485b8db7bfb8"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/mieru.git?branch=main#ff194821f4dd7738b07c91fbdf779738df47f514"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3526,7 +3526,6 @@ dependencies = [
  "sing",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -4419,16 +4418,7 @@ dependencies = [
  "derive-deftly",
  "libc",
  "paste",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "quick-xml"
-version = "0.37.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "331e97a1af0bf59823e6eadffe373d7b27f485be8748f71471c662c1f269b7fb"
-dependencies = [
- "memchr",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -4484,7 +4474,7 @@ dependencies = [
  "once_cell",
  "socket2 0.6.5",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5188,7 +5178,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6134,7 +6124,7 @@ dependencies = [
 [[package]]
 name = "sing-openconnect"
 version = "0.2.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-openconnect.git?branch=dev#2351d6d9bb2ba6354d7f15dd331ed4a55ca5e414"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-openconnect.git?branch=dev#774b06bcd500418351dfc9fadce7059cc3122333"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -6142,30 +6132,23 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "cbc",
- "ccm",
  "chacha20poly1305",
  "cipher 0.4.4",
  "des",
  "flate2",
- "futures",
  "hex",
  "hmac 0.12.1",
- "http",
  "httparse",
  "lz4_flex",
  "md-5",
  "p256 0.13.2",
- "p384 0.13.1",
- "p521",
  "parking_lot",
  "percent-encoding",
- "quick-xml",
  "rama-boring",
  "rama-boring-tokio",
  "rand 0.8.8",
  "regex",
  "roxmltree",
- "rsa",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -6175,7 +6158,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
- "uuid",
  "x25519-dalek 2.0.1",
  "zeroize",
 ]
@@ -6227,7 +6209,7 @@ dependencies = [
 [[package]]
 name = "sing-quic"
 version = "0.8.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-quic.git?branch=dev#482894ac9ab2837abaade4f949040a4416ab03a8"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-quic.git?branch=dev#2ae983274b7bac6ac720db9c0945a37cfe8724db"
 dependencies = [
  "async-trait",
  "blake2",
@@ -6342,7 +6324,7 @@ dependencies = [
 [[package]]
 name = "sing-trusttunnel"
 version = "0.4.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-trusttunnel.git?branch=dev#9d12ba31d78e243b8bbe1c3a0daba6a66264274f"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-trusttunnel.git?branch=dev#3551914fe5eff05304e885c063a633485ea43514"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6362,7 +6344,7 @@ dependencies = [
 [[package]]
 name = "sing-tun"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#c7bb5cf17cc45f6a8cee18d1fc2f14d9d7d343fd"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6384,7 +6366,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-core"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#c7bb5cf17cc45f6a8cee18d1fc2f14d9d7d343fd"
 dependencies = [
  "arc-swap",
  "bitflags 2.13.2",
@@ -6399,7 +6381,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-device"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#c7bb5cf17cc45f6a8cee18d1fc2f14d9d7d343fd"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -6416,7 +6398,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-flow"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#c7bb5cf17cc45f6a8cee18d1fc2f14d9d7d343fd"
 dependencies = [
  "arc-swap",
  "bitflags 2.13.2",
@@ -6432,7 +6414,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-monitor"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#c7bb5cf17cc45f6a8cee18d1fc2f14d9d7d343fd"
 dependencies = [
  "arc-swap",
  "libc",
@@ -6444,7 +6426,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-ping"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#c7bb5cf17cc45f6a8cee18d1fc2f14d9d7d343fd"
 dependencies = [
  "bytes",
  "libc",
@@ -6458,7 +6440,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-proto"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#c7bb5cf17cc45f6a8cee18d1fc2f14d9d7d343fd"
 dependencies = [
  "bitflags 2.13.2",
  "thiserror 2.0.21",
@@ -6467,7 +6449,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-redirect"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#c7bb5cf17cc45f6a8cee18d1fc2f14d9d7d343fd"
 dependencies = [
  "bitflags 2.13.2",
  "futures-io",
@@ -6483,7 +6465,7 @@ dependencies = [
 [[package]]
 name = "sing-tun-stack"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#b9134986a6cfa192a42673accf3da125298b05a9"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git?branch=dev#c7bb5cf17cc45f6a8cee18d1fc2f14d9d7d343fd"
 dependencies = [
  "arc-swap",
  "bitflags 2.13.2",
@@ -7018,10 +7000,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9002,7 +8984,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
