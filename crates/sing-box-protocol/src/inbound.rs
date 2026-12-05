@@ -1667,10 +1667,10 @@ async fn start_v2ray_listener(
 // 6. QUIC Inbounds (`HysteriaInbound`, `Hysteria2Inbound`, `TuicInbound`)
 // ============================================================================
 
-struct QuicInboundRouterDispatch {
-    in_type: &'static str,
-    tag: String,
-    ctx: ProtocolContext,
+pub(crate) struct QuicInboundRouterDispatch {
+    pub(crate) in_type: &'static str,
+    pub(crate) tag: String,
+    pub(crate) ctx: ProtocolContext,
 }
 
 #[async_trait]

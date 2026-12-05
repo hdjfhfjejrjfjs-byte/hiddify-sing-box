@@ -750,13 +750,16 @@ pub fn apply_tls_tricks_to_hello(record: &[u8], tricks: &TLSTricksOptions) -> Op
     let mut changed = false;
 
     if tricks.mixedcase_sni {
-        if let Some(span) = index_tls_server_name(&hs) {
-            if let Ok(sni_str) = std::str::from_utf8(&span.server_name) {
-                let mixed = randomize_sni_case(sni_str);
-                let mixed_bytes = mixed.as_bytes();
-                if mixed_bytes.len() == span.length {
-                    hs[span.index..span.index + span.length].copy_from_slice(mixed_bytes);
-                    changed = true;
+        if let Some(span) = index_tls_server_name(&record[..5 + rec_len]) {
+            if span.index >= 5 && span.index - 5 + span.length <= hs.len() {
+                if let Ok(sni_str) = std::str::from_utf8(&span.server_name) {
+                    let mixed = randomize_sni_case(sni_str);
+                    let mixed_bytes = mixed.as_bytes();
+                    if mixed_bytes.len() == span.length {
+                        let hs_off = span.index - 5;
+                        hs[hs_off..hs_off + span.length].copy_from_slice(mixed_bytes);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -955,6 +958,7 @@ impl FinalMaskChain {
                     write_count: 0,
                     pending: Vec::new(),
                     pending_pos: 0,
+                    sni_splits: Vec::new(),
                     sleeping: None,
                 }),
                 TcpMaskSpec::Merge { max_bytes } => Box::new(MergeStream {
@@ -989,6 +993,7 @@ impl FinalMaskChain {
                     write_count: 0,
                     pending: Vec::new(),
                     pending_pos: 0,
+                    sni_splits: Vec::new(),
                     sleeping: None,
                 }),
             };
@@ -1190,6 +1195,266 @@ impl Dialer for FinalMaskDialer {
     }
 }
 
+/// Computes byte split offsets inside a TLS ClientHello for each dot-separated SNI label
+/// (`common/tlsfragment/conn.go` `5807b3833` parity).
+///
+/// For any label of length >= 2 (e.g. `api`, `dns`), `split_at` is in `1..label.len()`,
+/// guaranteeing the cut is strictly inside the label and never leaves the server name whole.
+/// A 1-letter label cuts at `0` (before it), matching Go `min(len-1, 1) + rand.Intn(max(len-1, 1))`.
+pub fn sni_label_split_offsets(sni_index: usize, server_name: &[u8]) -> Vec<usize> {
+    let mut split_indexes = Vec::new();
+    let mut current_index = sni_index;
+    let labels: Vec<&[u8]> = server_name.split(|&b| b == b'.').collect();
+    let mut rng = rand::thread_rng();
+    for (i, label) in labels.iter().enumerate() {
+        if !label.is_empty() {
+            let min_off = label.len().saturating_sub(1).min(1);
+            let rand_span = label.len().saturating_sub(1).max(1);
+            let split_at = min_off + rng.gen_range(0..rand_span);
+            let cut = current_index + split_at;
+            if cut > 0 {
+                split_indexes.push(cut);
+            }
+        }
+        current_index += label.len();
+        if i + 1 < labels.len() {
+            current_index += 1;
+        }
+    }
+    split_indexes
+}
+
+/// Splits a complete TLS Handshake ClientHello record (`0x16 0x03 ...`) at `sni_label_split_offsets`
+/// into separate valid TLS records (`common/tlsfragment/conn.go` `splitRecord = true` parity),
+/// returning the list of framed TLS records. Returns `None` if `buf` is not a ClientHello with SNI.
+pub fn split_client_hello_sni_records(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if buf.len() <= 5 || buf[0] != 0x16 || buf[1] != 0x03 {
+        return None;
+    }
+    let rec_len = usize::from(u16::from_be_bytes([buf[3], buf[4]]));
+    if 5 + rec_len > buf.len() {
+        return None;
+    }
+    let first_record = &buf[..5 + rec_len];
+    let span = index_tls_server_name(first_record)?;
+    if span.index < 5 || span.server_name.is_empty() {
+        return None;
+    }
+    let cuts = sni_label_split_offsets(span.index - 5, &span.server_name);
+    if cuts.is_empty() {
+        return None;
+    }
+    let hs = &first_record[5..];
+    let mut records = Vec::with_capacity(cuts.len() + 2);
+    let mut prev = 0usize;
+    for cut in cuts {
+        let clamped = cut.min(hs.len());
+        if clamped > prev && clamped < hs.len() {
+            let chunk = &hs[prev..clamped];
+            let mut rec = Vec::with_capacity(5 + chunk.len());
+            rec.extend_from_slice(&buf[..3]);
+            rec.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            rec.extend_from_slice(chunk);
+            records.push(rec);
+            prev = clamped;
+        }
+    }
+    if prev == 0 {
+        return None;
+    }
+    let tail_hs = &hs[prev..];
+    let mut last_rec = Vec::with_capacity(5 + tail_hs.len());
+    last_rec.extend_from_slice(&buf[..3]);
+    last_rec.extend_from_slice(&(tail_hs.len() as u16).to_be_bytes());
+    last_rec.extend_from_slice(tail_hs);
+    records.push(last_rec);
+
+    if buf.len() > 5 + rec_len {
+        records.push(buf[5 + rec_len..].to_vec());
+    }
+    Some(records)
+}
+
+/// Stream wrapper equivalent to Go `tlsfragment.NewConn(conn, ctx, waitAck, splitRecord, fallbackDelay)`.
+/// Splits the first TLS ClientHello write across SNI labels (optionally reframing each piece as a
+/// standalone TLS record) and paces pieces when `fallback_delay` is non-zero.
+pub struct SniRecordFragmentStream {
+    inner: BoxStream,
+    split_record: bool,
+    fallback_delay: Duration,
+    done_hello: bool,
+    chunks: Vec<Vec<u8>>,
+    chunk_idx: usize,
+    chunk_off: usize,
+    orig_write_len: usize,
+    sleeping: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl SniRecordFragmentStream {
+    pub fn new(inner: BoxStream, split_record: bool, fallback_delay: Duration) -> Self {
+        Self {
+            inner,
+            split_record,
+            fallback_delay,
+            done_hello: false,
+            chunks: Vec::new(),
+            chunk_idx: 0,
+            chunk_off: 0,
+            orig_write_len: 0,
+            sleeping: None,
+        }
+    }
+}
+
+impl AsyncRead for SniRecordFragmentStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SniRecordFragmentStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = &mut *self;
+        if this.chunks.is_empty() {
+            if this.done_hello {
+                return Pin::new(&mut this.inner).poll_write(cx, buf);
+            }
+            this.done_hello = true;
+            let maybe_chunks = if this.split_record {
+                split_client_hello_sni_records(buf)
+            } else {
+                index_tls_server_name(buf).and_then(|span| {
+                    let cuts = sni_label_split_offsets(span.index, &span.server_name);
+                    if cuts.is_empty() {
+                        return None;
+                    }
+                    let mut pieces = Vec::with_capacity(cuts.len() + 1);
+                    let mut prev = 0usize;
+                    for cut in cuts {
+                        let c = cut.min(buf.len());
+                        if c > prev && c < buf.len() {
+                            pieces.push(buf[prev..c].to_vec());
+                            prev = c;
+                        }
+                    }
+                    if prev == 0 {
+                        return None;
+                    }
+                    pieces.push(buf[prev..].to_vec());
+                    Some(pieces)
+                })
+            };
+            match maybe_chunks {
+                Some(pieces) if pieces.len() > 1 => {
+                    this.chunks = pieces;
+                    this.chunk_idx = 0;
+                    this.chunk_off = 0;
+                    this.orig_write_len = buf.len();
+                }
+                _ => return Pin::new(&mut this.inner).poll_write(cx, buf),
+            }
+        }
+
+        while this.chunk_idx < this.chunks.len() {
+            if let Some(ref mut sleep_fut) = this.sleeping {
+                match sleep_fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => this.sleeping = None,
+                }
+            }
+            let cur = &this.chunks[this.chunk_idx][this.chunk_off..];
+            match Pin::new(&mut this.inner).poll_write(cx, cur) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    this.chunks.clear();
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(0)) => {
+                    this.chunks.clear();
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "sni fragment write zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    this.chunk_off += n;
+                    if this.chunk_off >= this.chunks[this.chunk_idx].len() {
+                        this.chunk_idx += 1;
+                        this.chunk_off = 0;
+                        if this.chunk_idx < this.chunks.len() && !this.fallback_delay.is_zero() {
+                            this.sleeping = Some(Box::pin(tokio::time::sleep(this.fallback_delay)));
+                        }
+                    }
+                }
+            }
+        }
+        let orig = this.orig_write_len;
+        this.chunks.clear();
+        this.chunk_idx = 0;
+        this.chunk_off = 0;
+        Poll::Ready(Ok(orig))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl AsyncStream for SniRecordFragmentStream {
+    fn local_addr(&self) -> io::Result<Socksaddr> {
+        self.inner.local_addr()
+    }
+    fn remote_addr(&self) -> io::Result<Socksaddr> {
+        self.inner.remote_addr()
+    }
+}
+
+/// Dialer wrapper equivalent to Go `warp.sniFragmentDialer` (`08c4b2fe4`), wrapping TCP streams in
+/// [`SniRecordFragmentStream`] with `split_record = true`.
+pub struct SniRecordFragmentDialer {
+    pub inner: Arc<dyn Dialer>,
+    pub fallback_delay: Duration,
+}
+
+#[async_trait]
+impl Dialer for SniRecordFragmentDialer {
+    async fn dial_stream(
+        &self,
+        cancel: &CancelToken,
+        destination: &Socksaddr,
+    ) -> io::Result<BoxStream> {
+        let stream = self.inner.dial_stream(cancel, destination).await?;
+        Ok(Box::new(SniRecordFragmentStream::new(
+            stream,
+            true,
+            self.fallback_delay,
+        )))
+    }
+
+    async fn listen_packet(
+        &self,
+        cancel: &CancelToken,
+        destination: &Socksaddr,
+    ) -> io::Result<ArcPacketConn> {
+        self.inner.listen_packet(cancel, destination).await
+    }
+}
+
 struct FragmentStream {
     inner: BoxStream,
     length: XrayRange,
@@ -1200,6 +1465,7 @@ struct FragmentStream {
     write_count: u32,
     pending: Vec<u8>,
     pending_pos: usize,
+    sni_splits: Vec<usize>,
     sleeping: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
@@ -1230,6 +1496,12 @@ impl AsyncWrite for FragmentStream {
             }
             this.pending = buf.to_vec();
             this.pending_pos = 0;
+            this.sni_splits.clear();
+            if this.split_at_sni {
+                if let Some(span) = index_tls_server_name(&this.pending) {
+                    this.sni_splits = sni_label_split_offsets(span.index, &span.server_name);
+                }
+            }
         }
 
         while this.pending_pos < this.pending.len() {
@@ -1240,11 +1512,18 @@ impl AsyncWrite for FragmentStream {
                 }
             }
             let rem = this.pending.len() - this.pending_pos;
-            let chunk_sz = if this.split_at_sni && this.pending_pos == 0 && this.pending.len() > 9 {
-                if let Some(span) = index_tls_server_name(&this.pending[5..]) {
-                    (5 + span.index + span.length / 2).clamp(1, rem)
+            let chunk_sz = if !this.sni_splits.is_empty() {
+                while this
+                    .sni_splits
+                    .first()
+                    .is_some_and(|&cut| cut <= this.pending_pos)
+                {
+                    this.sni_splits.remove(0);
+                }
+                if let Some(&next_cut) = this.sni_splits.first() {
+                    (next_cut - this.pending_pos).clamp(1, rem)
                 } else {
-                    (this.length.sample().max(1) as usize).min(rem)
+                    rem
                 }
             } else {
                 (this.length.sample().max(1) as usize).min(rem)
@@ -1626,5 +1905,91 @@ impl AsyncPacketConn for MaskedPacketConn {
 
     async fn close(&self) -> io::Result<()> {
         self.inner.close().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_client_hello_with_sni(hostname: &str) -> Vec<u8> {
+        let name_bytes = hostname.as_bytes();
+        // SNI extension: type(0x0000), ext_len, list_len, host_type(0x00), name_len, name
+        let sni_list_len = (3 + name_bytes.len()) as u16;
+        let sni_ext_len = 2 + sni_list_len;
+        let exts_len = 4 + sni_ext_len;
+        let mut hs = Vec::new();
+        hs.push(0x01); // ClientHello
+        let hs_body_len = 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + usize::from(exts_len);
+        hs.push(((hs_body_len >> 16) & 0xff) as u8);
+        hs.push(((hs_body_len >> 8) & 0xff) as u8);
+        hs.push((hs_body_len & 0xff) as u8);
+        hs.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
+        hs.extend_from_slice(&[0x11; 32]); // Random
+        hs.push(0); // Session ID len 0
+        hs.extend_from_slice(&2u16.to_be_bytes());
+        hs.extend_from_slice(&[0x13, 0x01]); // TLS_AES_128_GCM_SHA256
+        hs.push(1);
+        hs.push(0); // Null compression
+        hs.extend_from_slice(&exts_len.to_be_bytes());
+        hs.extend_from_slice(&0u16.to_be_bytes()); // ext type SNI
+        hs.extend_from_slice(&sni_ext_len.to_be_bytes());
+        hs.extend_from_slice(&sni_list_len.to_be_bytes());
+        hs.push(0x00); // host_name
+        hs.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+        hs.extend_from_slice(name_bytes);
+
+        let mut record = Vec::with_capacity(5 + hs.len());
+        record.extend_from_slice(&[0x16, 0x03, 0x01]);
+        record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hs);
+        record
+    }
+
+    #[test]
+    fn test_sni_first_label_always_cut_inside_label() {
+        let hello = sample_client_hello_with_sni("api.cloudflareclient.com");
+        let span = index_tls_server_name(&hello).expect("must locate SNI");
+        assert_eq!(span.server_name, b"api.cloudflareclient.com");
+
+        for _ in 0..500 {
+            let cuts = sni_label_split_offsets(span.index, &span.server_name);
+            assert_eq!(cuts.len(), 3);
+            // First label "api" (len 3): cut must be at +1 or +2, NEVER +0 (`5807b3833`)!
+            assert!(
+                cuts[0] == span.index + 1 || cuts[0] == span.index + 2,
+                "unexpected first label cut {} (sni.index={})",
+                cuts[0],
+                span.index
+            );
+            // Second label "cloudflareclient" starts at `span.index + 4`
+            let second_start = span.index + 4;
+            assert!(cuts[1] >= second_start + 1 && cuts[1] < second_start + 16);
+            // Third label "com" starts at `second_start + 17`
+            let third_start = second_start + 17;
+            assert!(cuts[2] == third_start + 1 || cuts[2] == third_start + 2);
+        }
+
+        // Single-letter first label ("a.example.com") cuts at `0` (`sni.index`) as in Go
+        let single_cuts = sni_label_split_offsets(50, b"a.example.com");
+        assert_eq!(single_cuts[0], 50);
+
+        // `split_client_hello_sni_records` produces valid TLS records that reassemble to original handshake
+        let records = split_client_hello_sni_records(&hello).expect("must split into TLS records");
+        assert!(records.len() >= 4);
+        let mut reassembled_hs = Vec::new();
+        for rec in &records {
+            assert_eq!(&rec[..3], &[0x16, 0x03, 0x01]);
+            let len = usize::from(u16::from_be_bytes([rec[3], rec[4]]));
+            assert_eq!(rec.len(), 5 + len);
+            // No single record may contain the full "api.cloudflareclient.com" string
+            assert!(
+                !rec[5..]
+                    .windows(b"api.cloudflareclient.com".len())
+                    .any(|w| w == b"api.cloudflareclient.com")
+            );
+            reassembled_hs.extend_from_slice(&rec[5..]);
+        }
+        assert_eq!(&reassembled_hs[..], &hello[5..]);
     }
 }

@@ -59,11 +59,16 @@ impl PartialEq for ProxyIpInfo {
 
 impl Eq for ProxyIpInfo {}
 
-/// Single URL-test observation (`adapter.URLTestHistory` + Hiddify `IPv6`, `IpInfo`, `IsFromCache`).
+/// Number of timed HEAD round-trips after the initial warmup request (`urltest.JitterSamples` parity).
+pub const JITTER_SAMPLES: usize = 5;
+
+/// Single URL-test observation (`adapter.URLTestHistory` + Hiddify `IPv6`, `IpInfo`, `IsFromCache`, `Tentative`, `Jitter`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct URLTestHistory {
     pub timestamp_unix_ms: u64,
     pub delay_ms: u16,
+    pub jitter_ms: u16,
+    pub tentative: bool,
     pub ipv6: Option<bool>,
     pub exit_ip: Option<IpAddr>,
     pub country_code: String,
@@ -206,6 +211,61 @@ pub fn extract_country_from_tag(tag: &str) -> Option<String> {
     None
 }
 
+/// Gives `history` the country of the first flag emoji in `tag` as cached `ProxyIpInfo` when
+/// `history.ip_info` is absent (`common/monitoring/h_name_region.go` `ed1cfac82` parity).
+pub fn fill_region_from_name(tag: &str, history: &mut URLTestHistory) {
+    if history.ip_info.is_some() {
+        return;
+    }
+    if let Some(region) = extract_country_from_tag(tag) {
+        if history.country_code.is_empty() {
+            history.country_code = region.clone();
+        }
+        history.ip_info = Some(ProxyIpInfo {
+            country_code: region,
+            from_cache: true,
+            ..Default::default()
+        });
+    }
+}
+
+/// Normalizes `on_demand_timeouts` (`h_staged.go:onDemandTimeouts` parity): strictly rising and
+/// non-zero, defaulting to `[2s, 4s, 10s]` (`testing` at 2s, `unavailable for now` at 4s, failed at 10s).
+pub fn normalize_on_demand_timeouts(raw: &[Duration]) -> Vec<Duration> {
+    let mut marks = Vec::with_capacity(raw.len());
+    for &d in raw {
+        if d.is_zero() {
+            continue;
+        }
+        if marks.last().is_some_and(|&prev| d <= prev) {
+            continue;
+        }
+        marks.push(d);
+    }
+    if marks.is_empty() {
+        vec![
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(10),
+        ]
+    } else {
+        marks
+    }
+}
+
+/// Mean absolute difference between consecutive round trips in milliseconds (`urltest.Jitter` parity).
+pub fn compute_jitter_ms(round_trips: &[Duration]) -> u16 {
+    if round_trips.len() < 2 {
+        return 0;
+    }
+    let mut total_nanos: u128 = 0;
+    for pair in round_trips.windows(2) {
+        total_nanos += pair[1].abs_diff(pair[0]).as_nanos();
+    }
+    let mean_ms = total_nanos / ((round_trips.len() - 1) as u128) / 1_000_000;
+    mean_ms.min((TIMEOUT_DELAY - 1) as u128) as u16
+}
+
 /// Central URL-test, exit-IP GeoIP lookup, IPv6 capability, and lazy `KeepTop` coordinator (`common/monitoring`).
 pub struct MonitoringHub {
     urls: RwLock<Vec<String>>,
@@ -214,7 +274,9 @@ pub struct MonitoringHub {
     on_demand_timeouts: Vec<Duration>,
     unified_delay: bool,
     verify_ipv6: bool,
+    measure_jitter: bool,
     histories: RwLock<HashMap<String, URLTestHistory>>,
+    confirmed_histories: RwLock<HashMap<String, URLTestHistory>>,
     ipv6_support: RwLock<HashMap<String, bool>>,
     keep_top: KeepTopController,
     tx: broadcast::Sender<MonitoringUpdate>,
@@ -236,18 +298,12 @@ impl MonitoringHub {
             .as_duration()
             .unwrap_or(Duration::from_secs(10));
 
-        let on_demand_timeouts: Vec<Duration> = if opts.on_demand_timeouts.is_empty() {
-            vec![
-                Duration::from_secs(1),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ]
-        } else {
-            opts.on_demand_timeouts
-                .iter()
-                .filter_map(|d| d.as_duration())
-                .collect()
-        };
+        let raw_marks: Vec<Duration> = opts
+            .on_demand_timeouts
+            .iter()
+            .filter_map(|d| d.as_duration())
+            .collect();
+        let on_demand_timeouts = normalize_on_demand_timeouts(&raw_marks);
 
         let mut ipv6_init = HashMap::new();
         for (tag, supported) in &opts.ipv6_declared {
@@ -263,7 +319,9 @@ impl MonitoringHub {
             on_demand_timeouts,
             unified_delay,
             verify_ipv6: opts.verify_ipv6,
+            measure_jitter: opts.measure_jitter,
             histories: RwLock::new(HashMap::new()),
+            confirmed_histories: RwLock::new(HashMap::new()),
             ipv6_support: RwLock::new(ipv6_init),
             keep_top: KeepTopController::new(opts.keep_top.clone()),
             tx,
@@ -323,6 +381,51 @@ impl MonitoringHub {
         self.histories.read().get(tag).cloned()
     }
 
+    /// Returns the confirmed view of `outbound_tag` for `group_tag` (`h_settle.go:confirmed` `32eba1293` parity):
+    /// - For the catch-all / UI (`group_tag.is_empty()`), or when the member has not yet worked in
+    ///   this run, a tentative stage notice is returned with `tentative = true`.
+    /// - For a routing group (`!group_tag.is_empty()`) when the member HAS worked in this run,
+    ///   a tentative stage notice is swapped for the member's last confirmed result so no group
+    ///   moves away or cuts open connections while a re-test is still in flight.
+    pub fn confirmed_history(&self, group_tag: &str, outbound_tag: &str) -> Option<URLTestHistory> {
+        let his = self.histories.read().get(outbound_tag).cloned()?;
+        if !his.tentative {
+            return Some(his);
+        }
+        if !group_tag.is_empty() {
+            if let Some(confirmed) = self.confirmed_histories.read().get(outbound_tag).cloned() {
+                if confirmed.is_alive() && !confirmed.is_from_cache {
+                    return Some(confirmed);
+                }
+            }
+        }
+        let mut marked = his;
+        marked.tentative = true;
+        Some(marked)
+    }
+
+    /// Seeds cached country region from a flag emoji in `tag` before the first IP lookup of a run
+    /// (`common/monitoring/h_name_region.go` `ed1cfac82` parity).
+    pub fn register_outbound_tag(&self, tag: &str) {
+        if tag.is_empty() {
+            return;
+        }
+        let mut guard = self.histories.write();
+        if let Some(existing) = guard.get_mut(tag) {
+            fill_region_from_name(tag, existing);
+            return;
+        }
+        let mut initial = URLTestHistory {
+            ipv6: self.ipv6_support.read().get(tag).copied(),
+            is_from_cache: true,
+            ..Default::default()
+        };
+        fill_region_from_name(tag, &mut initial);
+        if initial.ip_info.is_some() {
+            guard.insert(tag.to_string(), initial);
+        }
+    }
+
     pub fn all_histories(&self) -> BTreeMap<String, URLTestHistory> {
         self.histories
             .read()
@@ -337,6 +440,14 @@ impl MonitoringHub {
         } else if let Some(v6) = history.ipv6 {
             self.ipv6_support.write().insert(tag.to_string(), v6);
         }
+        fill_region_from_name(tag, &mut history);
+        if !history.tentative && !history.is_from_cache && history.is_alive() {
+            self.confirmed_histories
+                .write()
+                .insert(tag.to_string(), history.clone());
+        } else if !history.tentative && !history.is_alive() && history.delay_ms == TIMEOUT_DELAY {
+            self.confirmed_histories.write().remove(tag);
+        }
         self.histories
             .write()
             .insert(tag.to_string(), history.clone());
@@ -346,17 +457,58 @@ impl MonitoringHub {
         });
     }
 
+    /// Records a tentative staged-test notice (`491e27a95` `applyInterim` parity):
+    /// `"testing"` (`delay_ms == 0, tentative == true`) is skipped if the outbound is already shown
+    /// as untested (`is_from_cache || delay_ms == 0`) so its cached delay keeps ordering the list.
+    fn record_tentative_notice(&self, tag: &str, delay_ms: u16, now_ms: u64) {
+        let emit = {
+            let mut guard = self.histories.write();
+            if delay_ms == 0 {
+                if let Some(cur) = guard.get(tag) {
+                    if cur.is_from_cache || cur.delay_ms == 0 {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
+            let prev = guard.get(tag).cloned().unwrap_or_default();
+            let mut next = URLTestHistory {
+                timestamp_unix_ms: now_ms,
+                delay_ms,
+                jitter_ms: prev.jitter_ms,
+                tentative: true,
+                ipv6: prev.ipv6.or_else(|| self.ipv6_support.read().get(tag).copied()),
+                exit_ip: prev.exit_ip,
+                country_code: prev.country_code,
+                ip_info: prev.ip_info,
+                is_from_cache: false,
+                error: None,
+            };
+            fill_region_from_name(tag, &mut next);
+            guard.insert(tag.to_string(), next.clone());
+            next
+        };
+        let _ = self.tx.send(MonitoringUpdate {
+            tag: tag.to_string(),
+            history: emit,
+        });
+    }
+
     /// Marks an existing outbound/endpoint history as `is_from_cache = true` when replaced by
     /// `hot_reload` (`common/monitoring/h_registry.go:42-45` 1:1 parity), so UI shows it as waiting
     /// until the newly created instance finishes its own probe.
     pub fn mark_replaced_from_cache(&self, tag: &str) {
+        self.confirmed_histories.write().remove(tag);
         let updated = {
             let mut guard = self.histories.write();
             if let Some(h) = guard.get_mut(tag) {
                 h.is_from_cache = h.delay_ms != 0;
+                h.tentative = false;
                 if let Some(ref mut info) = h.ip_info {
                     info.from_cache = true;
                 }
+                fill_region_from_name(tag, h);
                 Some(h.clone())
             } else {
                 None
@@ -367,12 +519,15 @@ impl MonitoringHub {
                 tag: tag.to_string(),
                 history,
             });
+        } else {
+            self.register_outbound_tag(tag);
         }
     }
 
     /// Removes cached monitoring history for an outbound/endpoint deleted by `hot_reload`.
     pub fn remove_history(&self, tag: &str) {
         self.histories.write().remove(tag);
+        self.confirmed_histories.write().remove(tag);
         self.ipv6_support.write().remove(tag);
     }
 
@@ -393,6 +548,268 @@ impl MonitoringHub {
 
     pub fn verify_ipv6_enabled(&self) -> bool {
         self.verify_ipv6
+    }
+
+    pub fn measure_jitter_enabled(&self) -> bool {
+        self.measure_jitter
+    }
+
+    fn timeout_factor(&self, outbound: &dyn Outbound) -> u32 {
+        if outbound.outbound_type() == "psiphon"
+            && outbound.status() != crate::adapter::ProxyStatus::Ready
+        {
+            4
+        } else if !outbound.dependencies().is_empty()
+            || matches!(outbound.outbound_type(), "warp" | "psiphon" | "masque")
+        {
+            2
+        } else {
+            1
+        }
+    }
+
+    async fn finalize_successful_probe(
+        &self,
+        cancel: &CancelToken,
+        outbound: &Arc<dyn Outbound>,
+        primary_url: &str,
+        raw_delay_ms: u16,
+        factor: u32,
+    ) -> u16 {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let delay_ms = raw_delay_ms.clamp(1, TIMEOUT_DELAY - 1);
+        let (prev_live_ip, known_jitter) = {
+            let guard = self.histories.read();
+            let prev = guard.get(outbound.tag());
+            let ip = prev
+                .and_then(|h| h.ip_info.clone())
+                .filter(|info| !info.ip.is_empty() && !info.from_cache);
+            let jit = prev.map(|h| h.jitter_ms).unwrap_or(0);
+            (ip, jit)
+        };
+
+        let (interim_exit_ip, interim_cc, need_ip_lookup) = match &prev_live_ip {
+            Some(info) => (info.ip.parse().ok(), info.country_code.clone(), false),
+            None => (
+                None,
+                extract_country_from_tag(outbound.tag()).unwrap_or_default(),
+                !matches!(outbound.outbound_type(), "direct" | "block" | "dns"),
+            ),
+        };
+
+        // 1. Emit interim latency immediately (preserving known `jitter_ms`, `a558b3846` parity)
+        self.record_history(
+            outbound.tag(),
+            URLTestHistory {
+                timestamp_unix_ms: now_ms,
+                delay_ms,
+                jitter_ms: known_jitter,
+                tentative: false,
+                ipv6: self.outbound_ipv6_supported(outbound.tag()),
+                exit_ip: interim_exit_ip,
+                country_code: interim_cc.clone(),
+                ip_info: prev_live_ip.clone(),
+                is_from_cache: false,
+                error: None,
+            },
+        );
+
+        let mut final_ip_info = prev_live_ip;
+        let mut final_exit_ip = interim_exit_ip;
+        let mut final_cc = interim_cc;
+
+        // 2. Fetch live exit IP & country strictly over `outbound`
+        if need_ip_lookup && !cancel.is_cancelled() {
+            let custom_url = self.ipinfo_url.read().clone();
+            if let Ok(info) = fetch_outbound_ip_info(cancel, outbound.as_ref(), &custom_url).await {
+                if !cancel.is_cancelled() {
+                    final_exit_ip = info.ip.parse().ok();
+                    if !info.country_code.is_empty() {
+                        final_cc = info.country_code.clone();
+                    }
+                    final_ip_info = Some(info);
+                }
+            }
+        }
+
+        // 3. Optional jitter measurement (`measure_jitter`, `a558b3846` parity)
+        let mut final_jitter = known_jitter;
+        if self.measure_jitter
+            && !cancel.is_cancelled()
+            && !matches!(outbound.outbound_type(), "block" | "dns")
+        {
+            let jitter_timeout = self.url_test_timeout.saturating_mul(factor);
+            if let Ok(Ok(j)) = tokio::time::timeout(
+                jitter_timeout,
+                perform_http_url_test_jitter(cancel, outbound.as_ref(), primary_url),
+            )
+            .await
+            {
+                final_jitter = j;
+            }
+        }
+
+        if (final_ip_info.is_some() && need_ip_lookup || final_jitter != known_jitter)
+            && !cancel.is_cancelled()
+        {
+            let latest_delay = self
+                .histories
+                .read()
+                .get(outbound.tag())
+                .filter(|h| h.is_alive())
+                .map(|h| h.delay_ms)
+                .unwrap_or(delay_ms);
+            let done_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(now_ms);
+            self.record_history(
+                outbound.tag(),
+                URLTestHistory {
+                    timestamp_unix_ms: done_ms,
+                    delay_ms: latest_delay,
+                    jitter_ms: final_jitter,
+                    tentative: false,
+                    ipv6: self.outbound_ipv6_supported(outbound.tag()),
+                    exit_ip: final_exit_ip,
+                    country_code: final_cc,
+                    ip_info: final_ip_info,
+                    is_from_cache: false,
+                    error: None,
+                },
+            );
+        }
+        delay_ms
+    }
+
+    /// Runs a staged on-demand URL test (`h_staged.go:stagedURLTest` `32eba1293` + `491e27a95` parity):
+    /// - Single ping attempt (no multi-ping retry storm on tap/selection).
+    /// - Earlier marks (default `2s`) emit tentative `"testing"` (`delay_ms = 0`);
+    /// - Last mark before deadline (default `4s`) emits tentative `"unavailable for now"` (`TIMEOUT_DELAY`);
+    /// - Final mark (default `10s`) is the attempt deadline;
+    /// - An outbound that already worked in this run skips the first mark so its known latency stays until `4s`.
+    pub async fn url_test_on_demand(
+        &self,
+        cancel: &CancelToken,
+        outbound: &Arc<dyn Outbound>,
+        override_url: Option<&str>,
+    ) -> io::Result<u16> {
+        let primary_url = match override_url {
+            Some(u) if !u.is_empty() => u.to_string(),
+            _ => self
+                .urls
+                .read()
+                .first()
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_URLTEST_URL.to_string()),
+        };
+
+        let worked = self
+            .confirmed_histories
+            .read()
+            .get(outbound.tag())
+            .is_some_and(|h| h.is_alive() && !h.is_from_cache);
+        let factor = self.timeout_factor(outbound.as_ref());
+
+        let base_slice = if worked && self.on_demand_timeouts.len() > 1 {
+            &self.on_demand_timeouts[1..]
+        } else {
+            &self.on_demand_timeouts[..]
+        };
+        let marks: Vec<Duration> = base_slice
+            .iter()
+            .map(|d| d.saturating_mul(factor))
+            .collect();
+        let deadline = marks
+            .last()
+            .copied()
+            .unwrap_or_else(|| Duration::from_secs(10).saturating_mul(factor));
+        let notices = &marks[..marks.len().saturating_sub(1)];
+
+        let start = Instant::now();
+        let mut next_notice_idx = 0usize;
+        let ob_clone = Arc::clone(outbound);
+        let probe_cancel = cancel.child();
+        let probe_url = primary_url.clone();
+        let unified = self.unified_delay;
+        let mut attempt_fut = Box::pin(async move {
+            perform_http_url_test(&probe_cancel, ob_clone.as_ref(), &probe_url, unified).await
+        });
+        let deadline_sleep = tokio::time::sleep(deadline);
+        tokio::pin!(deadline_sleep);
+
+        let outcome: io::Result<u16> = loop {
+            let notice_wait = if next_notice_idx < notices.len() {
+                Some(notices[next_notice_idx].saturating_sub(start.elapsed()))
+            } else {
+                None
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    break Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
+                res = &mut attempt_fut => {
+                    break res;
+                }
+                _ = &mut deadline_sleep => {
+                    break Err(io::Error::new(io::ErrorKind::TimedOut, "URL test timeout"));
+                }
+                _ = async {
+                    match notice_wait {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    next_notice_idx += 1;
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    if next_notice_idx < notices.len() {
+                        // Earlier mark: "testing" (delay 0, tentative)
+                        self.record_tentative_notice(outbound.tag(), 0, now_ms);
+                    } else {
+                        // Final notice before deadline: "unavailable for now" (TIMEOUT_DELAY, tentative)
+                        self.record_tentative_notice(outbound.tag(), TIMEOUT_DELAY, now_ms);
+                    }
+                }
+            }
+        };
+
+        match outcome {
+            Ok(raw_delay_ms) => {
+                let delay_ms = self
+                    .finalize_successful_probe(cancel, outbound, &primary_url, raw_delay_ms, factor)
+                    .await;
+                Ok(delay_ms)
+            }
+            Err(e) => {
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                self.record_history(
+                    outbound.tag(),
+                    URLTestHistory {
+                        timestamp_unix_ms: now_ms,
+                        delay_ms: TIMEOUT_DELAY,
+                        jitter_ms: 0,
+                        tentative: false,
+                        ipv6: self.outbound_ipv6_supported(outbound.tag()),
+                        exit_ip: None,
+                        country_code: String::new(),
+                        ip_info: None,
+                        is_from_cache: false,
+                        error: Some(e.to_string()),
+                    },
+                );
+                Err(e)
+            }
+        }
     }
 
     /// Runs an HTTP(S) latency probe (`URLTest`) over `outbound`, emits the interim ping immediately,
@@ -416,22 +833,18 @@ impl MonitoringHub {
             }
         };
 
-        let is_chained = !outbound.dependencies().is_empty()
-            || matches!(outbound.outbound_type(), "warp" | "psiphon" | "masque");
+        let factor = self.timeout_factor(outbound.as_ref());
+        let is_chained = factor > 1;
         let had_fresh_ok = self
             .histories
             .read()
             .get(outbound.tag())
             .is_some_and(|h| h.is_alive() && !h.is_from_cache);
-        let attempt_timeout = if outbound.outbound_type() == "psiphon"
-            && outbound.status() != crate::adapter::ProxyStatus::Ready
-        {
-            // Go `defaultEstablishTunnelTimeout`: first Psiphon connect downloads RSL + opens OSSH/Meek
+        let attempt_timeout = if factor >= 4 {
             self.url_test_timeout
                 .saturating_mul(4)
                 .max(Duration::from_secs(45))
-        } else if is_chained {
-            // Go `chainedTimeoutFactor = 2` (`common/monitoring/h_chain.go:16`)
+        } else if factor == 2 {
             self.url_test_timeout
                 .saturating_mul(2)
                 .max(Duration::from_secs(20))
@@ -441,25 +854,30 @@ impl MonitoringHub {
 
         let mut res: Result<io::Result<u16>, tokio::time::error::Elapsed> =
             Ok(Err(io::Error::other("no URL test targets")));
+        let mut chosen_url = candidate_urls
+            .first()
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_URLTEST_URL.to_string());
         for target_url in &candidate_urls {
+            chosen_url = target_url.clone();
             res = tokio::time::timeout(
                 attempt_timeout,
                 perform_http_url_test(cancel, outbound.as_ref(), target_url, self.unified_delay),
             )
             .await;
-            if !matches!(res, Ok(Ok(_)))
-                && !cancel.is_cancelled()
-                && is_chained
-                && !had_fresh_ok
-            {
-                // Go `singleURLTest` (`h_chain.go:118-150`) 1x retry after `chainColdRetryWait = 500ms`
+            if !matches!(res, Ok(Ok(_))) && !cancel.is_cancelled() && is_chained && !had_fresh_ok {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                 }
                 res = tokio::time::timeout(
                     attempt_timeout,
-                    perform_http_url_test(cancel, outbound.as_ref(), target_url, self.unified_delay),
+                    perform_http_url_test(
+                        cancel,
+                        outbound.as_ref(),
+                        target_url,
+                        self.unified_delay,
+                    ),
                 )
                 .await;
             }
@@ -475,78 +893,9 @@ impl MonitoringHub {
 
         match res {
             Ok(Ok(raw_delay_ms)) => {
-                let delay_ms = raw_delay_ms.clamp(1, TIMEOUT_DELAY - 1);
-                let prev_live_ip = self
-                    .histories
-                    .read()
-                    .get(outbound.tag())
-                    .and_then(|h| h.ip_info.clone())
-                    .filter(|info| !info.ip.is_empty() && !info.from_cache);
-
-                let (interim_exit_ip, interim_cc, need_ip_lookup) = match &prev_live_ip {
-                    Some(info) => (info.ip.parse().ok(), info.country_code.clone(), false),
-                    None => (
-                        None,
-                        extract_country_from_tag(outbound.tag()).unwrap_or_default(),
-                        !matches!(outbound.outbound_type(), "direct" | "block" | "dns"),
-                    ),
-                };
-
-                // 1. Emit interim latency immediately so UI ping rows update without waiting on GeoIP
-                self.record_history(
-                    outbound.tag(),
-                    URLTestHistory {
-                        timestamp_unix_ms: now_ms,
-                        delay_ms,
-                        ipv6: self.outbound_ipv6_supported(outbound.tag()),
-                        exit_ip: interim_exit_ip,
-                        country_code: interim_cc,
-                        ip_info: prev_live_ip,
-                        is_from_cache: false,
-                        error: None,
-                    },
-                );
-
-                // 2. Fetch live exit IP & country strictly over `outbound` (`hiddify/ipinfo` parity)
-                if need_ip_lookup && !cancel.is_cancelled() {
-                    let custom_url = self.ipinfo_url.read().clone();
-                    if let Ok(info) =
-                        fetch_outbound_ip_info(cancel, outbound.as_ref(), &custom_url).await
-                    {
-                        if !cancel.is_cancelled() {
-                            let latest_delay = self
-                                .histories
-                                .read()
-                                .get(outbound.tag())
-                                .filter(|h| h.is_alive())
-                                .map(|h| h.delay_ms)
-                                .unwrap_or(delay_ms);
-                            let exit_ip = info.ip.parse().ok();
-                            let cc = if !info.country_code.is_empty() {
-                                info.country_code.clone()
-                            } else {
-                                extract_country_from_tag(outbound.tag()).unwrap_or_default()
-                            };
-                            let done_ms = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_millis() as u64)
-                                .unwrap_or(now_ms);
-                            self.record_history(
-                                outbound.tag(),
-                                URLTestHistory {
-                                    timestamp_unix_ms: done_ms,
-                                    delay_ms: latest_delay,
-                                    ipv6: self.outbound_ipv6_supported(outbound.tag()),
-                                    exit_ip,
-                                    country_code: cc,
-                                    ip_info: Some(info),
-                                    is_from_cache: false,
-                                    error: None,
-                                },
-                            );
-                        }
-                    }
-                }
+                let delay_ms = self
+                    .finalize_successful_probe(cancel, outbound, &chosen_url, raw_delay_ms, factor)
+                    .await;
                 Ok(delay_ms)
             }
             Ok(Err(e)) => {
@@ -555,6 +904,8 @@ impl MonitoringHub {
                     URLTestHistory {
                         timestamp_unix_ms: now_ms,
                         delay_ms: TIMEOUT_DELAY,
+                        jitter_ms: 0,
+                        tentative: false,
                         ipv6: self.outbound_ipv6_supported(outbound.tag()),
                         exit_ip: None,
                         country_code: String::new(),
@@ -572,6 +923,8 @@ impl MonitoringHub {
                     URLTestHistory {
                         timestamp_unix_ms: now_ms,
                         delay_ms: TIMEOUT_DELAY,
+                        jitter_ms: 0,
+                        tentative: false,
                         ipv6: self.outbound_ipv6_supported(outbound.tag()),
                         exit_ip: None,
                         country_code: String::new(),
@@ -1098,6 +1451,94 @@ pub async fn perform_http_url_test(
     Ok(elapsed.as_millis().clamp(1, (TIMEOUT_DELAY - 1) as u128) as u16)
 }
 
+/// Opens a single HTTP/1.1 keep-alive connection through `outbound` and times [`JITTER_SAMPLES`]
+/// consecutive `HEAD` round-trips after an initial untimed warmup `HEAD` (`urltest.URLTestJitter`
+/// `a558b3846` parity). Requires at least 2 timed round-trips on the same connection.
+pub async fn perform_http_url_test_jitter(
+    cancel: &CancelToken,
+    outbound: &dyn Outbound,
+    url_str: &str,
+) -> io::Result<u16> {
+    let effective_url = if url_str.is_empty() {
+        DEFAULT_URLTEST_URL
+    } else {
+        url_str
+    };
+    let parsed = Url::parse(effective_url)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid URL: {e}")))?;
+    let is_https = parsed.scheme().eq_ignore_ascii_case("https");
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing URL host"))?;
+    let port = parsed.port().unwrap_or(if is_https { 443 } else { 80 });
+    let dest = Socksaddr::parse(&format!("{host}:{port}"));
+
+    let tcp_stream = outbound.dial_stream(cancel, &dest).await?;
+    let io_stream: sing::BoxStream = if is_https {
+        let tls = TlsClientOptions {
+            server_name: host.to_string(),
+            alpn: vec![b"http/1.1".to_vec()],
+            ..Default::default()
+        }
+        .build()?;
+        let tls_s = tls.connect(cancel, tcp_stream).await?;
+        Box::new(TlsAsAsyncStream(tls_s))
+    } else {
+        tcp_stream
+    };
+
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io_stream))
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let path_and_query = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()),
+        None => {
+            if parsed.path().is_empty() {
+                "/".to_string()
+            } else {
+                parsed.path().to_string()
+            }
+        }
+    };
+
+    let mut round_trips = Vec::with_capacity(JITTER_SAMPLES);
+    for i in 0..=JITTER_SAMPLES {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if sender.ready().await.is_err() {
+            break;
+        }
+        let req = Request::builder()
+            .method("HEAD")
+            .uri(&path_and_query)
+            .header("Host", host)
+            .header("Connection", "keep-alive")
+            .body(Empty::<Bytes>::new())
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let t0 = Instant::now();
+        let Ok(resp) = sender.send_request(req).await else {
+            break;
+        };
+        let _ = resp.into_body().collect().await;
+        if i > 0 {
+            round_trips.push(t0.elapsed());
+        }
+    }
+
+    if round_trips.len() < 2 {
+        return Err(io::Error::other(format!(
+            "too few round trips to measure jitter: {}",
+            round_trips.len()
+        )));
+    }
+    Ok(compute_jitter_ms(&round_trips))
+}
+
 struct TlsAsAsyncStream(sing::BoxTlsStream);
 
 impl tokio::io::AsyncRead for TlsAsAsyncStream {
@@ -1192,5 +1633,58 @@ mod tests {
             ..Default::default()
         };
         assert!(ok.is_alive());
+    }
+
+    #[test]
+    fn test_flag_region_jitter_and_staged_defaults() {
+        // 1. Flag in proxy tag becomes cached IpInfo (`ed1cfac82`)
+        let hub = MonitoringHub::new(None, false);
+        assert_eq!(
+            hub.on_demand_timeouts(),
+            &[
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(10)
+            ]
+        );
+        hub.register_outbound_tag("🇺🇸 128 - Hysteria2/QUIC - 13337");
+        let seeded = hub
+            .history("🇺🇸 128 - Hysteria2/QUIC - 13337")
+            .expect("flag region must be seeded");
+        assert_eq!(seeded.country_code, "US");
+        assert!(seeded.is_from_cache);
+        let ip_info = seeded.ip_info.expect("cached IpInfo expected");
+        assert_eq!(ip_info.country_code, "US");
+        assert!(ip_info.from_cache);
+
+        // 2. Jitter computation (`a558b3846`)
+        assert_eq!(compute_jitter_ms(&[Duration::from_millis(50)]), 0);
+        let samples = [
+            Duration::from_millis(20),
+            Duration::from_millis(50), // |30|
+            Duration::from_millis(30), // |20|
+            Duration::from_millis(70), // |40|
+            Duration::from_millis(40), // |30| -> mean = 120 / 4 = 30 ms
+        ];
+        assert_eq!(compute_jitter_ms(&samples), 30);
+
+        // 3. Confirmed vs tentative catch-all (`32eba1293` + `491e27a95`)
+        hub.record_history(
+            "node-a",
+            URLTestHistory {
+                timestamp_unix_ms: 1000,
+                delay_ms: 120,
+                ..Default::default()
+            },
+        );
+        hub.record_tentative_notice("node-a", TIMEOUT_DELAY, 2000);
+        // Catch-all (`""`) sees tentative miss marked `tentative = true`
+        let catch_all = hub.confirmed_history("", "node-a").unwrap();
+        assert_eq!(catch_all.delay_ms, TIMEOUT_DELAY);
+        assert!(catch_all.tentative);
+        // Routing group (`"proxy"`) keeps the last confirmed 120ms result!
+        let group_view = hub.confirmed_history("proxy", "node-a").unwrap();
+        assert_eq!(group_view.delay_ms, 120);
+        assert!(!group_view.tentative);
     }
 }

@@ -42,7 +42,10 @@ use russh::keys::decode_secret_key;
 use serde_json::{Map, Value};
 use sing::socks::{CMD_CONNECT, SocksVersion, client_handshake_v5};
 use sing::uot::{UotConn, UotRequest, VERSION as UOT_VERSION, request_destination};
-use sing::{ArcPacketConn, AsyncStream, BoxStream, CancelToken, Dialer, Socksaddr};
+use sing::{
+    ArcPacketConn, AsyncPacketConn, AsyncStream, BoxStream, CancelToken, Dialer, PacketBuf,
+    SocksHost, Socksaddr,
+};
 use sing_box_common::adapter::{InboundContext, LastError, Lifecycle, Outbound, ProxyStatus, StartStage, StatusTracker};
 use sing_box_common::dialer::build_dialer;
 use sing_box_common::tls::build_client_tls;
@@ -787,15 +790,17 @@ fn resolve_psiphon_config_bytes(raw_value: &str) -> Result<(Vec<u8>, bool), Stri
         URL_SAFE_NO_PAD as B64_URL_RAW,
     };
     let no_pad = value.trim_end_matches('=');
-    for dec in [
+    if let Some(bytes) = [
         B64_STD.decode(value),
         B64_STD_RAW.decode(no_pad),
         B64_URL.decode(value),
         B64_URL_RAW.decode(no_pad),
-    ] {
-        if let Ok(bytes) = dec {
-            return Ok((bytes, false));
-        }
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    {
+        return Ok((bytes, false));
     }
     Err("invalid psiphon config (expected JSON, base64, or \"hiddify\")".into())
 }
@@ -965,12 +970,8 @@ impl PsiphonOutbound {
         let controller = PsiphonController::with_dialer(pcfg, dialer)
             .map_err(|e| format!("psiphon controller: {e}"))?;
 
-        // Go `protocol/psiphon/outbound.go:117` parity: Psiphon SSH supports TCP only.
-        let networks = if opts.network.is_empty() {
-            vec!["tcp".to_string()]
-        } else {
-            default_networks(&opts.network)
-        };
+        // Go `protocol/psiphon/outbound.go:113` (`38d2fca9e` parity): TCP + UDP over `udpgw`.
+        let networks = default_networks(&opts.network);
 
         Ok(Arc::new(Self {
             tag,
@@ -983,6 +984,406 @@ impl PsiphonOutbound {
             cancel: Mutex::new(CancelToken::new()),
             run_handle: AsyncMutex::new(None),
         }))
+    }
+}
+
+const PSIPHON_UDPGW_SERVER_ADDR: &str = "127.0.0.1:7300";
+const PSIPHON_UDPGW_FLAG_KEEPALIVE: u8 = 1 << 0;
+const PSIPHON_UDPGW_FLAG_REBIND: u8 = 1 << 1;
+const PSIPHON_UDPGW_FLAG_IPV6: u8 = 1 << 3;
+const PSIPHON_UDPGW_MAX_PAYLOAD: usize = 32768;
+const PSIPHON_UDPGW_FLOW_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn psiphon_quic_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "QUIC (UDP port 443) is not carried by psiphon: the browser falls back to TCP",
+    )
+}
+
+fn unmap_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
+/// Encodes one `badvpn-udpgw` frame (`psiphon/udpgw.go:writePacket` parity).
+pub fn encode_udpgw_frame(
+    conn_id: u16,
+    remote: SocketAddr,
+    rebind: bool,
+    payload: &[u8],
+) -> io::Result<Vec<u8>> {
+    if payload.len() > PSIPHON_UDPGW_MAX_PAYLOAD {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "udpgw payload exceeds maximum size",
+        ));
+    }
+    let ip = unmap_ip(remote.ip());
+    let mut flags = 0u8;
+    if rebind {
+        flags |= PSIPHON_UDPGW_FLAG_REBIND;
+    }
+    let addr_len = match ip {
+        std::net::IpAddr::V4(_) => 4usize,
+        std::net::IpAddr::V6(_) => {
+            flags |= PSIPHON_UDPGW_FLAG_IPV6;
+            16usize
+        }
+    };
+    let preamble_size = 7 + addr_len;
+    let body_size = (preamble_size - 2 + payload.len()) as u16;
+    let mut out = Vec::with_capacity(preamble_size + payload.len());
+    out.extend_from_slice(&body_size.to_le_bytes());
+    out.push(flags);
+    out.extend_from_slice(&conn_id.to_le_bytes());
+    match ip {
+        std::net::IpAddr::V4(v4) => out.extend_from_slice(&v4.octets()),
+        std::net::IpAddr::V6(v6) => out.extend_from_slice(&v6.octets()),
+    }
+    out.extend_from_slice(&remote.port().to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Reads and decodes one `badvpn-udpgw` frame (`psiphon/udpgw.go:readUDPGWMessage` parity),
+/// returning `Ok(None)` for keepalive frames or `Ok(Some((conn_id, remote, payload)))`.
+pub async fn read_udpgw_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<Option<(u16, SocketAddr, Vec<u8>)>> {
+    let mut len_le = [0u8; 2];
+    reader.read_exact(&mut len_le).await?;
+    let size = usize::from(u16::from_le_bytes(len_le));
+    if !(3..=21 + PSIPHON_UDPGW_MAX_PAYLOAD).contains(&size) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid udpgw message size",
+        ));
+    }
+    let mut body = vec![0u8; size];
+    reader.read_exact(&mut body).await?;
+    let flags = body[0];
+    let conn_id = u16::from_le_bytes([body[1], body[2]]);
+    if (flags & PSIPHON_UDPGW_FLAG_KEEPALIVE) != 0 {
+        return Ok(None);
+    }
+    if (flags & PSIPHON_UDPGW_FLAG_IPV6) != 0 {
+        if size < 21 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid udpgw IPv6 message size",
+            ));
+        }
+        let mut oct = [0u8; 16];
+        oct.copy_from_slice(&body[3..19]);
+        let port = u16::from_be_bytes([body[19], body[20]]);
+        let ip = unmap_ip(std::net::IpAddr::V6(std::net::Ipv6Addr::from(oct)));
+        Ok(Some((conn_id, SocketAddr::new(ip, port), body[21..].to_vec())))
+    } else {
+        if size < 9 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid udpgw IPv4 message size",
+            ));
+        }
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            body[3], body[4], body[5], body[6],
+        ));
+        let port = u16::from_be_bytes([body[7], body[8]]);
+        Ok(Some((conn_id, SocketAddr::new(ip, port), body[9..].to_vec())))
+    }
+}
+
+type UdpgwDialFn = Arc<
+    dyn Fn(
+            CancelToken,
+        )
+            -> Pin<Box<dyn std::future::Future<Output = io::Result<BoxStream>> + Send + 'static>>
+        + Send
+        + Sync,
+>;
+
+struct UdpgwFlowEntry {
+    conn_id: u16,
+    last_active: std::time::Instant,
+}
+
+struct UdpgwActiveChannel {
+    writer: AsyncMutex<tokio::io::WriteHalf<BoxStream>>,
+    flows_by_addr: Mutex<HashMap<SocketAddr, UdpgwFlowEntry>>,
+    addrs_by_id: Arc<RwLock<HashMap<u16, SocketAddr>>>,
+    next_conn_id: Mutex<u16>,
+}
+
+/// Unconnected UDP `AsyncPacketConn` multiplexed over Psiphon's `127.0.0.1:7300` `udpgw` channel
+/// (`protocol/psiphon/h_udp.go:udpgwPacketConn` `38d2fca9e` parity).
+pub struct PsiphonUdpgwPacketConn {
+    dial_channel: UdpgwDialFn,
+    channel: AsyncMutex<Option<Arc<UdpgwActiveChannel>>>,
+    incoming_rx: AsyncMutex<tokio::sync::mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
+    incoming_tx: tokio::sync::mpsc::Sender<(Vec<u8>, SocketAddr)>,
+    fail_err: Arc<Mutex<Option<String>>>,
+    closed_by_caller: Arc<std::sync::atomic::AtomicBool>,
+    cancel: CancelToken,
+}
+
+impl PsiphonUdpgwPacketConn {
+    pub fn new(dial_channel: UdpgwDialFn) -> Arc<Self> {
+        let (incoming_tx, incoming_rx) = tokio::sync::mpsc::channel(64);
+        Arc::new(Self {
+            dial_channel,
+            channel: AsyncMutex::new(None),
+            incoming_rx: AsyncMutex::new(incoming_rx),
+            incoming_tx,
+            fail_err: Arc::new(Mutex::new(None)),
+            closed_by_caller: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel: CancelToken::new(),
+        })
+    }
+
+    fn close_error(&self) -> io::Error {
+        if let Some(msg) = self.fail_err.lock().clone() {
+            io::Error::new(io::ErrorKind::BrokenPipe, msg)
+        } else {
+            io::Error::new(io::ErrorKind::NotConnected, "udpgw packet connection closed")
+        }
+    }
+
+    async fn get_or_open_channel(&self) -> io::Result<Arc<UdpgwActiveChannel>> {
+        if self.cancel.is_cancelled() {
+            return Err(self.close_error());
+        }
+        let mut guard = self.channel.lock().await;
+        if let Some(ref ch) = *guard {
+            return Ok(Arc::clone(ch));
+        }
+        let stream = (self.dial_channel)(self.cancel.child()).await?;
+        let (mut rd, wr) = tokio::io::split(stream);
+        let addrs_by_id: Arc<RwLock<HashMap<u16, SocketAddr>>> = Arc::new(RwLock::new(HashMap::new()));
+        let ch = Arc::new(UdpgwActiveChannel {
+            writer: AsyncMutex::new(wr),
+            flows_by_addr: Mutex::new(HashMap::new()),
+            addrs_by_id: Arc::clone(&addrs_by_id),
+            next_conn_id: Mutex::new(1),
+        });
+        *guard = Some(Arc::clone(&ch));
+
+        let tx = self.incoming_tx.clone();
+        let fail_err = Arc::clone(&self.fail_err);
+        let closed_by_caller = Arc::clone(&self.closed_by_caller);
+        let tok = self.cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                let frame = tokio::select! {
+                    _ = tok.cancelled() => break,
+                    res = read_udpgw_frame(&mut rd) => res,
+                };
+                match frame {
+                    Ok(None) => continue,
+                    Ok(Some((conn_id, remote_from_frame, payload))) => {
+                        let source = addrs_by_id
+                            .read()
+                            .get(&conn_id)
+                            .copied()
+                            .unwrap_or(remote_from_frame);
+                        if tx.send((payload, source)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        if !closed_by_caller.load(Ordering::Acquire) {
+                            let mut slot = fail_err.lock();
+                            if slot.is_none() {
+                                *slot = Some(format!("udpgw channel closed: {e}"));
+                            }
+                            tok.cancel();
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(ch)
+    }
+}
+
+#[async_trait]
+impl AsyncPacketConn for PsiphonUdpgwPacketConn {
+    async fn read_packet(&self, buf: &mut PacketBuf) -> io::Result<Socksaddr> {
+        let mut rx = self.incoming_rx.lock().await;
+        if let Ok((payload, source)) = rx.try_recv() {
+            let n = payload.len().min(buf.free_len());
+            buf.extend(n).copy_from_slice(&payload[..n]);
+            return Ok(Socksaddr::from_socket_addr(source));
+        }
+        tokio::select! {
+            biased;
+            pkt = rx.recv() => match pkt {
+                Some((payload, source)) => {
+                    let n = payload.len().min(buf.free_len());
+                    buf.extend(n).copy_from_slice(&payload[..n]);
+                    Ok(Socksaddr::from_socket_addr(source))
+                }
+                None => Err(self.close_error()),
+            },
+            _ = self.cancel.cancelled() => {
+                if let Ok((payload, source)) = rx.try_recv() {
+                    let n = payload.len().min(buf.free_len());
+                    buf.extend(n).copy_from_slice(&payload[..n]);
+                    return Ok(Socksaddr::from_socket_addr(source));
+                }
+                Err(self.close_error())
+            }
+        }
+    }
+
+    async fn write_packet(&self, packet: PacketBuf, destination: &Socksaddr) -> io::Result<()> {
+        let Some(raw_ip) = destination.ip() else {
+            // `h_udp.go:160`: drop non-IP datagram silently (`udpgw` carries IP addresses only)
+            return Ok(());
+        };
+        if destination.port == 443 {
+            // `h_udp.go:165`: drop QUIC datagram silently on an already-open packet conn
+            return Ok(());
+        }
+        let target = SocketAddr::new(unmap_ip(raw_ip), destination.port);
+        let ch = self.get_or_open_channel().await?;
+        let now = std::time::Instant::now();
+        let (conn_id, rebind) = {
+            let mut flows = ch.flows_by_addr.lock();
+            let mut reverse = ch.addrs_by_id.write();
+            // Reap idle flows (`flowIdleTimeout = 2m`)
+            flows.retain(|_, entry| {
+                if now.saturating_duration_since(entry.last_active) >= PSIPHON_UDPGW_FLOW_IDLE_TIMEOUT {
+                    reverse.remove(&entry.conn_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some(existing) = flows.get_mut(&target) {
+                existing.last_active = now;
+                (existing.conn_id, false)
+            } else {
+                let mut next_id = ch.next_conn_id.lock();
+                let mut candidate = *next_id;
+                for _ in 0..=u16::MAX {
+                    if !reverse.contains_key(&candidate) {
+                        break;
+                    }
+                    candidate = candidate.wrapping_add(1);
+                }
+                *next_id = candidate.wrapping_add(1);
+                flows.insert(
+                    target,
+                    UdpgwFlowEntry {
+                        conn_id: candidate,
+                        last_active: now,
+                    },
+                );
+                reverse.insert(candidate, target);
+                (candidate, true)
+            }
+        };
+
+        let frame = encode_udpgw_frame(conn_id, target, rebind, packet.bytes())?;
+        let mut wr = ch.writer.lock().await;
+        if let Err(e) = wr.write_all(&frame).await {
+            let mut slot = self.fail_err.lock();
+            if slot.is_none() {
+                *slot = Some(format!("udpgw flow to {target}: {e}"));
+            }
+            drop(slot);
+            self.cancel.cancel();
+            return Err(e);
+        }
+        let _ = wr.flush().await;
+        Ok(())
+    }
+
+    fn local_addr(&self) -> io::Result<Socksaddr> {
+        Ok(Socksaddr::from_ipv4(std::net::Ipv4Addr::UNSPECIFIED, 0))
+    }
+
+    async fn close(&self) -> io::Result<()> {
+        self.closed_by_caller.store(true, Ordering::Release);
+        self.cancel.cancel();
+        if let Some(ch) = self.channel.lock().await.take() {
+            let mut wr = ch.writer.lock().await;
+            let _ = wr.shutdown().await;
+        }
+        Ok(())
+    }
+}
+
+/// Maps domain `destination` <-> resolved `SocketAddr` for `PsiphonOutbound::listen_packet`
+/// (`bufio.NewNATPacketConn` in `protocol/psiphon/outbound.go:242` parity).
+struct PsiphonDomainNatPacketConn {
+    inner: ArcPacketConn,
+    resolved: Socksaddr,
+    original: Socksaddr,
+}
+
+#[async_trait]
+impl AsyncPacketConn for PsiphonDomainNatPacketConn {
+    async fn read_packet(&self, buf: &mut PacketBuf) -> io::Result<Socksaddr> {
+        let src = self.inner.read_packet(buf).await?;
+        if src == self.resolved {
+            Ok(self.original.clone())
+        } else {
+            Ok(src)
+        }
+    }
+
+    async fn write_packet(&self, packet: PacketBuf, destination: &Socksaddr) -> io::Result<()> {
+        if destination == &self.original {
+            self.inner.write_packet(packet, &self.resolved).await
+        } else {
+            self.inner.write_packet(packet, destination).await
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Socksaddr> {
+        self.inner.local_addr()
+    }
+
+    async fn close(&self) -> io::Result<()> {
+        self.inner.close().await
+    }
+}
+
+impl PsiphonOutbound {
+    async fn resolve_udp_destination(
+        &self,
+        cancel: &CancelToken,
+        destination: &Socksaddr,
+    ) -> io::Result<std::net::IpAddr> {
+        if let Some(ip) = destination.ip() {
+            return Ok(unmap_ip(ip));
+        }
+        let SocksHost::Fqdn(ref fqdn) = destination.host else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty UDP destination",
+            ));
+        };
+        let ips = self
+            .ctx
+            .dns_router
+            .lookup(cancel, fqdn, InboundContext::default(), None)
+            .await?;
+        let first = ips.into_iter().next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("no address for {fqdn}"),
+            )
+        })?;
+        Ok(unmap_ip(first))
     }
 }
 
@@ -1012,13 +1413,33 @@ impl Dialer for PsiphonOutbound {
 
     async fn listen_packet(
         &self,
-        _cancel: &CancelToken,
-        _destination: &Socksaddr,
+        cancel: &CancelToken,
+        destination: &Socksaddr,
     ) -> io::Result<ArcPacketConn> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "UDP is not supported by psiphon outbound",
-        ))
+        if destination.port == 443 {
+            return Err(psiphon_quic_error());
+        }
+        let resolved_ip = self.resolve_udp_destination(cancel, destination).await?;
+        let ctrl = Arc::clone(&self.controller);
+        let dial_fn: UdpgwDialFn = Arc::new(move |tok: CancelToken| {
+            let ctrl = Arc::clone(&ctrl);
+            Box::pin(async move {
+                ctrl.dial_with_cancel(&tok, PSIPHON_UDPGW_SERVER_ADDR, true)
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))
+            })
+        });
+        let raw_conn: ArcPacketConn = PsiphonUdpgwPacketConn::new(dial_fn);
+        let resolved_sa = Socksaddr::from_ip(resolved_ip, destination.port);
+        if destination != &resolved_sa {
+            Ok(Arc::new(PsiphonDomainNatPacketConn {
+                inner: raw_conn,
+                resolved: resolved_sa,
+                original: destination.clone(),
+            }))
+        } else {
+            Ok(raw_conn)
+        }
     }
 }
 
@@ -3287,16 +3708,63 @@ mod psiphon_hiddify_tests {
         )
         .expect("PsiphonOutbound must accept config='hiddify' sentinel without HInvalid");
         assert_eq!(ob.outbound_type(), TYPE_PSIPHON);
-        assert_eq!(ob.networks(), &["tcp".to_string()]);
+        assert_eq!(ob.networks(), &["tcp".to_string(), "udp".to_string()]);
         assert_eq!(ob.dependencies(), &["select".to_string()]);
 
-        // UDP listen_packet must fail immediately with Unsupported so `dns-multi-remote` falls back to DoH in 0ms
-        let udp_err = ob
-            .listen_packet(&CancelToken::new(), &Socksaddr::parse("1.1.1.1:53"))
+        // QUIC (UDP port 443) is still refused (`38d2fca9e`) so browsers fall back to TCP
+        let quic_err = ob
+            .listen_packet(&CancelToken::new(), &Socksaddr::parse("1.1.1.1:443"))
             .await
             .err()
-            .expect("Psiphon listen_packet must reject UDP");
-        assert_eq!(udp_err.kind(), io::ErrorKind::Unsupported);
+            .expect("Psiphon listen_packet must reject QUIC UDP 443");
+        assert_eq!(quic_err.kind(), io::ErrorKind::Unsupported);
+
+        // Non-443 UDP opens a udpgw packet connection; verify full badvpn-udpgw E2E framing + channel-close failure!
+        let (cli_io, mut srv_io) = tokio::io::duplex(65536);
+        let cli_slot = Arc::new(Mutex::new(Some(Box::new(cli_io) as BoxStream)));
+        let slot_for_dial = Arc::clone(&cli_slot);
+        let udpgw_conn = PsiphonUdpgwPacketConn::new(Arc::new(move |_| {
+            let taken = slot_for_dial.lock().take();
+            Box::pin(async move {
+                taken.ok_or_else(|| io::Error::other("mock udpgw already taken"))
+            })
+        }));
+
+        let srv_task = tokio::spawn(async move {
+            let (conn_id, remote, payload) = read_udpgw_frame(&mut srv_io)
+                .await
+                .unwrap()
+                .expect("expected data frame");
+            assert_eq!(remote, "8.8.8.8:53".parse::<SocketAddr>().unwrap());
+            assert_eq!(payload, b"dns-query");
+            let reply = encode_udpgw_frame(conn_id, remote, false, b"dns-answer").unwrap();
+            srv_io.write_all(&reply).await.unwrap();
+            srv_io.flush().await.unwrap();
+            // Drop `srv_io` to simulate tunnel udpgw channel closing: reader must fail immediately, not hang!
+            drop(srv_io);
+        });
+
+        udpgw_conn
+            .write_packet(
+                PacketBuf::from_slice_with_headroom(0, b"dns-query", 0),
+                &Socksaddr::parse("8.8.8.8:53"),
+            )
+            .await
+            .unwrap();
+        let mut rx_buf = PacketBuf::with_size(256);
+        let from = udpgw_conn.read_packet(&mut rx_buf).await.unwrap();
+        assert_eq!(from, Socksaddr::parse("8.8.8.8:53"));
+        assert_eq!(rx_buf.bytes(), b"dns-answer");
+
+        srv_task.await.unwrap();
+        let mut closed_buf = PacketBuf::with_size(256);
+        let closed_res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            udpgw_conn.read_packet(&mut closed_buf),
+        )
+        .await
+        .expect("udpgw channel EOF must wake reader without hanging");
+        assert!(closed_res.is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

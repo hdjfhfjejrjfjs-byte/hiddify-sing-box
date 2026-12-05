@@ -313,7 +313,7 @@ async fn get_proxy_delay(
     let timeout = Duration::from_millis(if q.timeout == 0 { 5000 } else { q.timeout });
     match tokio::time::timeout(
         timeout,
-        state.monitoring.url_test_outbound(&cancel, &out, url_opt),
+        state.monitoring.url_test_on_demand(&cancel, &out, url_opt),
     )
     .await
     {

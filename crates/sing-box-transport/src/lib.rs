@@ -35,7 +35,10 @@ pub use ws_http::{
     RawH2DataStream, WsByteStream, accept_httpupgrade, accept_websocket, dial_httpupgrade,
     dial_v2ray_http, dial_websocket, serve_v2ray_http_connection,
 };
-pub use xhttp::{XHttpServerSessions, dial_xdrive, dial_xhttp, serve_xhttp_connection};
+pub use xhttp::{
+    XHttpServerSessions, XHttpXmuxPool, dial_xdrive, dial_xhttp, dial_xhttp_pooled,
+    serve_xhttp_connection,
+};
 
 /// Adapts `sing::BoxTlsStream` into a `sing::AsyncStream`.
 pub struct TlsIoAdapter(pub BoxTlsStream);
@@ -91,6 +94,8 @@ pub struct V2RayClientTransport {
     tls: Option<Arc<dyn TlsClientConnector>>,
     quic_client: Option<Arc<QuicTransportClient>>,
     xhttp_download: Option<DownloadDialerTuple>,
+    xhttp_xmux: Option<Arc<XHttpXmuxPool>>,
+    xhttp_dl_xmux: Option<Arc<XHttpXmuxPool>>,
     options: Option<V2RayTransportOptions>,
 }
 
@@ -125,6 +130,8 @@ impl V2RayClientTransport {
                 tls: None,
                 quic_client: Some(qc),
                 xhttp_download: None,
+                xhttp_xmux: None,
+                xhttp_dl_xmux: None,
                 options: transport_opts.cloned(),
             }));
         }
@@ -189,6 +196,18 @@ impl V2RayClientTransport {
             None
         };
 
+        let (xhttp_xmux, xhttp_dl_xmux) =
+            if let Some(V2RayTransportOptions::XHttp(xh)) = transport_opts {
+                let main_pool = XHttpXmuxPool::new(xh.base.xmux.as_ref());
+                let dl_pool = xh
+                    .download
+                    .as_ref()
+                    .map(|dl| XHttpXmuxPool::new(dl.base.xmux.as_ref()));
+                (Some(main_pool), dl_pool)
+            } else {
+                (None, None)
+            };
+
         Ok(Arc::new(Self {
             dialer,
             dest,
@@ -196,6 +215,8 @@ impl V2RayClientTransport {
             tls,
             quic_client: None,
             xhttp_download,
+            xhttp_xmux,
+            xhttp_dl_xmux,
             options: transport_opts.cloned(),
         }))
     }
@@ -265,7 +286,7 @@ impl V2RayClientTransport {
                 dial_mkcp(cancel, &self.dialer, &self.dest, kcp).await
             }
             Some(V2RayTransportOptions::XHttp(xh)) => {
-                dial_xhttp(
+                dial_xhttp_pooled(
                     cancel,
                     &self.dialer,
                     &self.dest,
@@ -273,6 +294,8 @@ impl V2RayClientTransport {
                     self.xhttp_download.as_ref(),
                     &self.default_host,
                     xh,
+                    self.xhttp_xmux.as_ref(),
+                    self.xhttp_dl_xmux.as_ref(),
                 )
                 .await
             }
@@ -293,6 +316,12 @@ impl V2RayClientTransport {
     pub async fn close(&self) {
         if let Some(ref qc) = self.quic_client {
             qc.close().await;
+        }
+        if let Some(ref pool) = self.xhttp_xmux {
+            pool.clear();
+        }
+        if let Some(ref dl_pool) = self.xhttp_dl_xmux {
+            dl_pool.clear();
         }
     }
 }
@@ -759,5 +788,66 @@ mod tests {
             assert_eq!(&echoed, b"obfs-payload");
             srv_task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn test_xhttp_default_shares_three_http_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let xh: V2RayTransportOptions = serde_json::from_str(
+            r#"{"type":"xhttp","mode":"stream-one","path":"/pool-test"}"#,
+        )
+        .unwrap();
+        let srv_transport = V2RayServerTransport::new(
+            None,
+            None,
+            Some(xh.clone()),
+            Arc::new(EchoStreamHandler),
+        );
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+        let cancel = CancelToken::new();
+        let srv_tok = cancel.child();
+        tokio::spawn(async move {
+            while let Ok((tcp, peer)) = listener.accept().await {
+                accepted_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let st = Arc::clone(&srv_transport);
+                let ct = srv_tok.child();
+                tokio::spawn(async move {
+                    let _ = st
+                        .handle_tcp_connection(
+                            ct,
+                            Box::new(tcp),
+                            Socksaddr::from_socket_addr(peer),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let dialer: Arc<dyn Dialer> = Arc::new(SystemDialer::new());
+        let cli_transport = V2RayClientTransport::build(
+            dialer,
+            Socksaddr::from_socket_addr(addr),
+            None,
+            Some(&xh),
+            None,
+        )
+        .unwrap();
+
+        // Keep 9 concurrent streams open simultaneously: default xmux must share 3 TCP/H2 connections!
+        let mut streams = Vec::new();
+        for i in 0..9u8 {
+            let mut s = cli_transport.open_stream(&cancel).await.unwrap();
+            s.write_all(&[b'A' + i; 16]).await.unwrap();
+            s.flush().await.unwrap();
+            let mut echoed = [0u8; 16];
+            s.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(echoed, [b'A' + i; 16]);
+            streams.push(s);
+        }
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 3);
+        drop(streams);
+        cancel.cancel();
     }
 }

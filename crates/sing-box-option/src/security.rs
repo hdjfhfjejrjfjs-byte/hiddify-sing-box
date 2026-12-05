@@ -53,6 +53,17 @@ pub fn outbound_specific_insecure_reason(specific: &OutboundSpecific) -> &'stati
         OutboundSpecific::Hysteria(o) => tls_insecure_reason(o.tls.as_ref()),
         OutboundSpecific::Hysteria2(o) => tls_insecure_reason(o.tls.as_ref()),
         OutboundSpecific::TUIC(o) => tls_insecure_reason(o.tls.as_ref()),
+        OutboundSpecific::Juicity(o) => {
+            if !o.pinned_certchain_sha256.is_empty() {
+                ""
+            } else if let Some(ref t) = o.tls {
+                let mut patched = t.clone();
+                patched.enabled = true; // Juicity is always TLS
+                tls_insecure_reason(Some(&patched))
+            } else {
+                ""
+            }
+        }
         OutboundSpecific::TrustTunnel(o) => tls_insecure_reason(o.tls.as_ref()),
         OutboundSpecific::MASQUE(o) => masque_insecure_reason(&o.tls),
         OutboundSpecific::Sudoku(o) => {
@@ -295,4 +306,55 @@ fn xray_user_field<'a>(settings: Option<&'a Map<String, Value>>, field: &str) ->
         .and_then(|user| user.get(field))
         .and_then(Value::as_str)
         .unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::JuicityOutboundOptions;
+
+    #[test]
+    fn test_juicity_and_xhttp_options_parity() {
+        let verified = OutboundSpecific::Juicity(Box::default());
+        assert_eq!(outbound_specific_insecure_reason(&verified), "");
+
+        let insecure = OutboundSpecific::Juicity(Box::new(JuicityOutboundOptions {
+            tls: Some(OutboundTLSOptions {
+                insecure: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        assert_eq!(
+            outbound_specific_insecure_reason(&insecure),
+            INSECURE_TLS_UNVERIFIED
+        );
+
+        let pinned = OutboundSpecific::Juicity(Box::new(JuicityOutboundOptions {
+            pinned_certchain_sha256: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into(),
+            tls: Some(OutboundTLSOptions {
+                insecure: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        assert_eq!(outbound_specific_insecure_reason(&pinned), "");
+
+        // XHTTP default xmux (`31966360f`): unset and empty `{}` both default to `max_connections = 3..3`
+        for raw in [
+            r#"{"type":"xhttp","path":"/a"}"#,
+            r#"{"type":"xhttp","path":"/a","xmux":{}}"#,
+        ] {
+            let parsed: crate::transport::V2RayTransportOptions =
+                serde_json::from_str(raw).unwrap();
+            let crate::transport::V2RayTransportOptions::XHttp(xh) = parsed else {
+                panic!("expected XHttp");
+            };
+            let xmux = xh.base.xmux.expect("xmux must be populated");
+            assert_eq!(xmux.max_connections.from, 3);
+            assert_eq!(xmux.max_connections.to, 3);
+            assert_eq!(xmux.max_concurrency.from, 0);
+            assert_eq!(xmux.max_concurrency.to, 0);
+        }
+    }
 }

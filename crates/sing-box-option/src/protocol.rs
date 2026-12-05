@@ -19,7 +19,7 @@ use crate::constant::{
     TYPE_ACME, TYPE_ANYTLS, TYPE_API, TYPE_AWG, TYPE_BALANCER, TYPE_BLOCK, TYPE_BOND, TYPE_BRIDGE,
     TYPE_CALL, TYPE_CCM, TYPE_CLOUDFLARE_ORIGIN_CA, TYPE_CLOUDFLARED, TYPE_CUSTOM, TYPE_DERP,
     TYPE_DIRECT, TYPE_DNS, TYPE_DNSTT, TYPE_FALLBACK, TYPE_GOOSE_RELAY, TYPE_HINVALID_CONFIG,
-    TYPE_HTTP, TYPE_HYSTERIA, TYPE_HYSTERIA_REALM, TYPE_HYSTERIA2,
+    TYPE_HTTP, TYPE_HYSTERIA, TYPE_HYSTERIA_REALM, TYPE_HYSTERIA2, TYPE_JUICITY,
     TYPE_LEGACY_WIREGUARD, TYPE_MASQUE, TYPE_MASQUE_CLIENT, TYPE_MASQUE_SERVER, TYPE_MASTER_DNS,
     TYPE_MIERU, TYPE_MIXED, TYPE_NAIVE, TYPE_OCM, TYPE_OOM_KILLER, TYPE_OPENCONNECT,
     TYPE_OPENVPN_CLIENT, TYPE_OPENVPN_SERVER, TYPE_PSIPHON, TYPE_REDIRECT, TYPE_RESOLVED,
@@ -1198,6 +1198,34 @@ pub struct TUICInboundOptions {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct JuicityUser {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uuid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JuicityInboundOptions {
+    #[serde(skip)]
+    pub listen: ListenOptions,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<JuicityUser>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub congestion_control: String,
+    #[serde(default, skip_serializing_if = "GoDuration::is_zero")]
+    pub auth_timeout: GoDuration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<InboundTLSOptions>,
+    #[serde(skip)]
+    pub quic: QUICOptions,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnyTLSInboundOptions {
     #[serde(skip)]
     pub listen: ListenOptions,
@@ -1867,6 +1895,31 @@ pub struct TUICOutboundOptions {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct JuicityOutboundOptions {
+    #[serde(skip)]
+    pub dialer: DialerOptions,
+    #[serde(skip)]
+    pub server: ServerOptions,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uuid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub congestion_control: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pinned_certchain_sha256: String,
+    #[serde(default, skip_serializing_if = "NetworkList::is_empty")]
+    pub network: NetworkList,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub underlay: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<OutboundTLSOptions>,
+    #[serde(skip)]
+    pub quic: QUICOptions,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnyTLSOutboundOptions {
     #[serde(skip)]
     pub dialer: DialerOptions,
@@ -2516,6 +2569,8 @@ pub struct BalancerOutboundOptions {
     pub pool: i32,
     #[serde(default, skip_serializing_if = "Listable::is_empty")]
     pub sticky_hash: Listable<String>,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub jitter_weight: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -3254,6 +3309,7 @@ pub enum InboundSpecific {
     Hysteria(Box<HysteriaInboundOptions>),
     Hysteria2(Box<Hysteria2InboundOptions>),
     TUIC(Box<TUICInboundOptions>),
+    Juicity(Box<JuicityInboundOptions>),
     AnyTLS(Box<AnyTLSInboundOptions>),
     ShadowTLS(Box<ShadowTLSInboundOptions>),
     Snell(Box<SnellInboundOptions>),
@@ -3361,6 +3417,8 @@ impl Serialize for Inbound {
             InboundSpecific::Hysteria2(o) => serialize_with_listen(o, &o.listen, Some(&o.quic))
                 .map_err(serde::ser::Error::custom)?,
             InboundSpecific::TUIC(o) => serialize_with_listen(o, &o.listen, Some(&o.quic))
+                .map_err(serde::ser::Error::custom)?,
+            InboundSpecific::Juicity(o) => serialize_with_listen(o, &o.listen, Some(&o.quic))
                 .map_err(serde::ser::Error::custom)?,
             InboundSpecific::AnyTLS(o) => {
                 serialize_with_listen(o, &o.listen, None).map_err(serde::ser::Error::custom)?
@@ -3590,6 +3648,16 @@ fn parse_inbound_specific(
             o.quic = quic;
             Ok(InboundSpecific::TUIC(Box::new(o)))
         }
+        TYPE_JUICITY => {
+            let listen = take_listen_strict(obj)?;
+            let quic = take_quic_strict(obj)?;
+            let mut o: JuicityInboundOptions =
+                serde_json::from_value(Value::Object(std::mem::take(obj)))
+                    .map_err(|e| e.to_string())?;
+            o.listen = listen;
+            o.quic = quic;
+            Ok(InboundSpecific::Juicity(Box::new(o)))
+        }
         TYPE_ANYTLS => {
             let listen = take_listen_strict(obj)?;
             let mut o: AnyTLSInboundOptions =
@@ -3697,6 +3765,7 @@ pub enum OutboundSpecific {
     Hysteria(Box<HysteriaOutboundOptions>),
     Hysteria2(Box<Hysteria2OutboundOptions>),
     TUIC(Box<TUICOutboundOptions>),
+    Juicity(Box<JuicityOutboundOptions>),
     AnyTLS(Box<AnyTLSOutboundOptions>),
     ShadowTLS(Box<ShadowTLSOutboundOptions>),
     Snell(Box<SnellOutboundOptions>),
@@ -3745,6 +3814,7 @@ impl Outbound {
             OutboundSpecific::Hysteria(o) => migrate_tls_fragment(&mut o.dialer, o.tls.as_ref()),
             OutboundSpecific::Hysteria2(o) => migrate_tls_fragment(&mut o.dialer, o.tls.as_ref()),
             OutboundSpecific::TUIC(o) => migrate_tls_fragment(&mut o.dialer, o.tls.as_ref()),
+            OutboundSpecific::Juicity(o) => migrate_tls_fragment(&mut o.dialer, o.tls.as_ref()),
             OutboundSpecific::AnyTLS(o) => migrate_tls_fragment(&mut o.dialer, o.tls.as_ref()),
             OutboundSpecific::ShadowTLS(o) => migrate_tls_fragment(&mut o.dialer, o.tls.as_ref()),
             OutboundSpecific::TrustTunnel(o) => migrate_tls_fragment(&mut o.dialer, o.tls.as_ref()),
@@ -3809,6 +3879,10 @@ impl Serialize for Outbound {
                     .map_err(serde::ser::Error::custom)?
             }
             OutboundSpecific::TUIC(o) => {
+                serialize_with_dialer(o, &o.dialer, Some(&o.server), Some(&o.quic))
+                    .map_err(serde::ser::Error::custom)?
+            }
+            OutboundSpecific::Juicity(o) => {
                 serialize_with_dialer(o, &o.dialer, Some(&o.server), Some(&o.quic))
                     .map_err(serde::ser::Error::custom)?
             }
@@ -4095,6 +4169,18 @@ fn parse_outbound_specific(
             o.server = server;
             o.quic = quic;
             Ok(OutboundSpecific::TUIC(Box::new(o)))
+        }
+        TYPE_JUICITY => {
+            let dialer = take_dialer_strict(obj, &[])?;
+            let server = take_server_strict(obj)?;
+            let quic = take_quic_strict(obj)?;
+            let mut o: JuicityOutboundOptions =
+                serde_json::from_value(Value::Object(std::mem::take(obj)))
+                    .map_err(|e| e.to_string())?;
+            o.dialer = dialer;
+            o.server = server;
+            o.quic = quic;
+            Ok(OutboundSpecific::Juicity(Box::new(o)))
         }
         TYPE_ANYTLS => {
             let dialer = take_dialer_strict(obj, &[])?;

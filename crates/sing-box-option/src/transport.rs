@@ -381,23 +381,25 @@ impl V2RayXHTTPBaseOptions {
         } else if self.uplink_chunk_size < 64 {
             self.uplink_chunk_size = 64;
         }
-        match self.xmux {
-            None => {
-                self.xmux = Some(V2RayXHTTPXmuxOptions {
-                    max_concurrency: XrayRange::new(1, 1),
-                    max_connections: XrayRange::default(),
-                    c_max_reuse_times: XrayRange::default(),
-                    h_max_request_times: XrayRange::new(600, 900),
-                    h_max_reusable_secs: XrayRange::new(1800, 3000),
-                    h_keep_alive_period: 0,
-                });
-            }
-            Some(ref xmux) => {
-                if xmux.max_connections.to > 0 && xmux.max_concurrency.to > 0 {
-                    return Err(
-                        "maxConnections cannot be specified together with maxConcurrency".into(),
-                    );
-                }
+        // H: Xray's default when xmux is unset or empty (`31966360f`): share 3 HTTP connections.
+        if self
+            .xmux
+            .as_ref()
+            .is_none_or(|x| *x == V2RayXHTTPXmuxOptions::default())
+        {
+            self.xmux = Some(V2RayXHTTPXmuxOptions {
+                max_concurrency: XrayRange::default(),
+                max_connections: XrayRange::new(3, 3),
+                c_max_reuse_times: XrayRange::default(),
+                h_max_request_times: XrayRange::new(600, 900),
+                h_max_reusable_secs: XrayRange::new(1800, 3000),
+                h_keep_alive_period: 0,
+            });
+        } else if let Some(ref xmux) = self.xmux {
+            if xmux.max_connections.to > 0 && xmux.max_concurrency.to > 0 {
+                return Err(
+                    "maxConnections cannot be specified together with maxConcurrency".into(),
+                );
             }
         }
         Ok(())

@@ -43,7 +43,7 @@ use sing_box_common::adapter::{
     ConnectionTracker, Endpoint, Inbound, InboundContext, LastError, Lifecycle, Outbound,
     PreMatchAction, PreMatchResult, ProxyStatus, Router, RuleSet, StartStage, StatusTracker,
 };
-use sing_box_common::dialer::build_dialer;
+use sing_box_common::dialer::{SniRecordFragmentDialer, build_dialer};
 use sing_box_common::tls::build_client_tls;
 use sing_box_dns::wire::{DnsMessage, QTYPE_A, QTYPE_AAAA};
 use sing_box_option::constant::{
@@ -1377,7 +1377,9 @@ fn decode_spki_der(pem_or_b64: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
+type DerTlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
+
+fn read_der_tlv(input: &[u8]) -> Option<DerTlv<'_>> {
     if input.len() < 2 {
         return None;
     }
@@ -3132,89 +3134,143 @@ impl WarpEndpoint {
 
         let api_ovr_snap = *self.api_override.lock();
         let res = async {
-            if !self.opts.profile.detour.trim().is_empty() {
-                let detour_tag = self.opts.profile.detour.trim().to_string();
+            let mut failures: Vec<(String, String)> = Vec::new();
+            let detour_tag = self.opts.profile.detour.trim().to_string();
+
+            // 1. First way (`h_register_detours.go:withWARPAPI` `08c4b2fe4` parity):
+            //    `profile.detour` when set, otherwise `self.opts.dialer` ("direct").
+            if !detour_tag.is_empty() {
                 self.wait_for_detour_ready(&detour_tag, cancel).await;
                 let d_opts = DialerOptions {
                     detour: detour_tag.clone(),
                     ..Default::default()
                 };
-                let dialer = build_dialer(
+                match build_dialer(
                     &d_opts,
+                    Some(Arc::clone(&self.ctx.outbound_manager)),
+                    Some(self.ctx.dns_manager()),
+                ) {
+                    Ok(dialer) => {
+                        log.info(format!(
+                            "registering Cloudflare WARP device via profile.detour={detour_tag:?}"
+                        ));
+                        match op(Arc::clone(&dialer), api_ovr_snap).await {
+                            Ok(v) => return Ok(v),
+                            Err(first_err) if !cancel.is_cancelled() => {
+                                log.warn(format!(
+                                    "initial WARP registration via {detour_tag:?} failed ({first_err}), retrying once after settle"
+                                ));
+                                tokio::select! {
+                                    _ = cancel.cancelled() => return Err(first_err),
+                                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                                }
+                                self.wait_for_detour_ready(&detour_tag, cancel).await;
+                                match op(dialer, api_ovr_snap).await {
+                                    Ok(v) => return Ok(v),
+                                    Err(e) => failures.push((detour_tag.clone(), e.to_string())),
+                                }
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Err(e) => failures.push((detour_tag.clone(), e)),
+                }
+            } else {
+                let primary_dialer = build_dialer(
+                    &self.opts.dialer,
                     Some(Arc::clone(&self.ctx.outbound_manager)),
                     Some(self.ctx.dns_manager()),
                 )
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-                log.info(format!(
-                    "registering Cloudflare WARP device via profile.detour={detour_tag:?}"
-                ));
-                match op(Arc::clone(&dialer), api_ovr_snap).await {
+                match op(primary_dialer, api_ovr_snap).await {
                     Ok(v) => return Ok(v),
-                    Err(first_err) if !cancel.is_cancelled() => {
-                        log.warn(format!(
-                            "initial WARP registration via {detour_tag:?} failed ({first_err}), retrying once after settle"
-                        ));
-                        tokio::select! {
-                            _ = cancel.cancelled() => return Err(first_err),
-                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                        }
-                        self.wait_for_detour_ready(&detour_tag, cancel).await;
-                        return op(dialer, api_ovr_snap).await;
+                    Err(first_err) => {
+                        failures.push(("direct".to_string(), first_err.to_string()));
                     }
-                    Err(e) => return Err(e),
                 }
             }
 
-            let primary_dialer = build_dialer(
-                &self.opts.dialer,
+            if cancel.is_cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+
+            // 2. Second way (`08c4b2fe4`): `"direct-sni-fragment"` — direct connection with
+            //    sing-box's own SNI-label + TLS-record fragmentation (`fallback_delay = 300ms`).
+            const SNI_FRAGMENT_WAY: &str = "direct-sni-fragment";
+            match build_dialer(
+                &DialerOptions::default(),
                 Some(Arc::clone(&self.ctx.outbound_manager)),
                 Some(self.ctx.dns_manager()),
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-
-            match op(primary_dialer, api_ovr_snap).await {
-                Ok(v) => return Ok(v),
-                Err(first_err) => {
-                    log.warn(format!(
-                        "primary WARP API registration failed ({first_err}), trying fallback outbounds"
-                    ));
-                    let mut candidates = self.ctx.outbound_manager.outbounds();
-                    candidates.retain(|ob| {
-                        ob.tag() != self.tag
-                            && !matches!(ob.outbound_type(), "block" | "dns" | "hinvalid")
-                            && !ob.dependencies().iter().any(|d| d == &self.tag)
+            ) {
+                Ok(direct) => {
+                    let sni_frag_dialer: Arc<dyn Dialer> = Arc::new(SniRecordFragmentDialer {
+                        inner: direct,
+                        fallback_delay: Duration::from_millis(300),
                     });
-                    candidates.sort_by_key(|ob| {
-                        self.ctx
-                            .monitoring
-                            .history(ob.tag())
-                            .and_then(|h| (h.delay_ms > 0 && h.error.is_none()).then_some(h.delay_ms))
-                            .unwrap_or(u16::MAX)
-                    });
-                    for ob in candidates.into_iter().take(6) {
-                        if cancel.is_cancelled() {
-                            break;
+                    match op(sni_frag_dialer, api_ovr_snap).await {
+                        Ok(v) => {
+                            log.info(format!(
+                                "registered Cloudflare WARP device via {SNI_FRAGMENT_WAY:?}"
+                            ));
+                            return Ok(v);
                         }
-                        let ob_dialer: Arc<dyn Dialer> = ob.clone();
-                        match op(ob_dialer, api_ovr_snap).await {
-                            Ok(v) => {
-                                log.info(format!(
-                                    "registered Cloudflare WARP device via fallback outbound {:?}",
-                                    ob.tag()
-                                ));
-                                return Ok(v);
-                            }
-                            Err(e) => {
-                                log.debug(format!(
-                                    "WARP registration via {:?} failed: {e}",
-                                    ob.tag()
-                                ));
-                            }
+                        Err(e) => {
+                            log.debug(format!(
+                                "WARP registration via {SNI_FRAGMENT_WAY:?} failed: {e}"
+                            ));
+                            failures.push((SNI_FRAGMENT_WAY.to_string(), e.to_string()));
                         }
                     }
-                    Err(first_err)
+                }
+                Err(e) => failures.push((SNI_FRAGMENT_WAY.to_string(), e)),
+            }
+
+            // 3. Remaining outbounds (`registerWays` parity)
+            let mut candidates = self.ctx.outbound_manager.outbounds();
+            candidates.retain(|ob| {
+                ob.tag() != self.tag
+                    && ob.tag() != detour_tag
+                    && !matches!(ob.outbound_type(), "block" | "dns" | "hinvalid")
+                    && !ob.dependencies().iter().any(|d| d == &self.tag)
+            });
+            candidates.sort_by_key(|ob| {
+                self.ctx
+                    .monitoring
+                    .history(ob.tag())
+                    .and_then(|h| (h.delay_ms > 0 && h.error.is_none()).then_some(h.delay_ms))
+                    .unwrap_or(u16::MAX)
+            });
+            for ob in candidates.into_iter().take(6) {
+                if cancel.is_cancelled() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
+                let ob_dialer: Arc<dyn Dialer> = ob.clone();
+                match op(ob_dialer, api_ovr_snap).await {
+                    Ok(v) => {
+                        log.info(format!(
+                            "registered Cloudflare WARP device via fallback outbound {:?}",
+                            ob.tag()
+                        ));
+                        return Ok(v);
+                    }
+                    Err(e) => {
+                        log.debug(format!(
+                            "WARP registration via {:?} failed: {e}",
+                            ob.tag()
+                        ));
+                        failures.push((ob.tag().to_string(), e.to_string()));
+                    }
                 }
             }
+
+            let joined = failures
+                .into_iter()
+                .map(|(way, err)| format!("{way}: {err}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(io::Error::other(format!(
+                "WARP API registration failed across all ways: {joined}"
+            )))
         }
         .await;
 

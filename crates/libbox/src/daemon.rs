@@ -347,7 +347,7 @@ impl StartedService {
         let cancel = CancelToken::new();
         inst.box_instance
             .monitoring()
-            .url_test_outbound(&cancel, &ob, url)
+            .url_test_on_demand(&cancel, &ob, url)
             .await
             .map_err(|e| e.to_string())
     }

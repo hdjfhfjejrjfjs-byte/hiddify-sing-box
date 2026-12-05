@@ -29,7 +29,9 @@ use sing::{
 use sing_box_option::tls::{InboundTLSOptions, OutboundTLSOptions, TLSTricksOptions};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use crate::dialer::{apply_tls_tricks_to_hello, find_extensions_length_offset};
+use crate::dialer::{
+    SniRecordFragmentStream, apply_tls_tricks_to_hello, find_extensions_length_offset,
+};
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -187,7 +189,12 @@ pub fn build_client_tls(
     if opts.record_fragment || opts.fragment || opts.tls_tricks.is_some() {
         Ok(Some(Arc::new(ShapedTlsClientConnector {
             inner: base_connector,
-            record_fragment: opts.record_fragment || opts.fragment,
+            fragment: opts.fragment,
+            record_fragment: opts.record_fragment,
+            fallback_delay: opts
+                .fragment_fallback_delay
+                .as_duration()
+                .unwrap_or(Duration::from_millis(500)),
             tls_tricks: opts.tls_tricks.clone(),
         })))
     } else {
@@ -274,7 +281,9 @@ pub fn build_server_tls(
 
 struct ShapedTlsClientConnector {
     inner: Arc<dyn TlsClientConnector>,
+    fragment: bool,
     record_fragment: bool,
+    fallback_delay: Duration,
     tls_tricks: Option<TLSTricksOptions>,
 }
 
@@ -295,7 +304,9 @@ impl TlsClientConnector for ShapedTlsClientConnector {
     fn with_server_name(&self, server_name: String) -> Arc<dyn TlsClientConnector> {
         Arc::new(Self {
             inner: self.inner.with_server_name(server_name),
+            fragment: self.fragment,
             record_fragment: self.record_fragment,
+            fallback_delay: self.fallback_delay,
             tls_tricks: self.tls_tricks.clone(),
         })
     }
@@ -303,7 +314,9 @@ impl TlsClientConnector for ShapedTlsClientConnector {
     fn with_alpn(&self, alpn: Vec<Vec<u8>>) -> Arc<dyn TlsClientConnector> {
         Arc::new(Self {
             inner: self.inner.with_alpn(alpn),
+            fragment: self.fragment,
             record_fragment: self.record_fragment,
+            fallback_delay: self.fallback_delay,
             tls_tricks: self.tls_tricks.clone(),
         })
     }
@@ -313,8 +326,19 @@ impl TlsClientConnector for ShapedTlsClientConnector {
         cancel: &CancelToken,
         mut stream: BoxStream,
     ) -> io::Result<BoxTlsStream> {
-        if self.record_fragment {
-            stream = Box::new(MirageStream::new(stream, 0));
+        if self.fragment || self.record_fragment {
+            // Cut inside SNI labels (`common/tlsfragment/conn.go` `5807b3833` parity):
+            // `record_fragment` reframes each SNI piece as its own TLS record; `fragment` paces writes.
+            let delay = if self.fragment {
+                self.fallback_delay
+            } else {
+                Duration::ZERO
+            };
+            stream = Box::new(SniRecordFragmentStream::new(
+                stream,
+                self.record_fragment,
+                delay,
+            ));
         }
         if let Some(ref tricks) = self.tls_tricks {
             stream = Box::new(TlsTricksStream {

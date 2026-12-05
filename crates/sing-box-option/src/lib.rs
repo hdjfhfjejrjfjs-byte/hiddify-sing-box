@@ -324,6 +324,8 @@ pub struct MonitoringOptions {
     pub ipv6_declared: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_top: Option<KeepTopOptions>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub measure_jitter: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

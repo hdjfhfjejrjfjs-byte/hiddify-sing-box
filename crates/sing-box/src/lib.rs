@@ -317,7 +317,7 @@ impl OutboundManager for RuntimeRegistry {
                 if let Some(iface) = mon.default_interface() {
                     return Some(DefaultInterfaceInfo {
                         name: iface.name,
-                        index: (iface.index > 0).then_some(iface.index as u32),
+                        index: (iface.index > 0).then_some(iface.index),
                         is_expensive: false,
                         is_constrained: false,
                     });
@@ -514,6 +514,7 @@ impl Box {
             let mut tagged = ep_opt.clone();
             tagged.tag = tag.clone();
             let (ep, lazy_handle) = build_endpoint_graceful(&tagged, &protocol_ctx);
+            monitoring.register_outbound_tag(&tag);
             registry.insert_endpoint(tag, ep, lazy_handle);
         }
 
@@ -527,6 +528,7 @@ impl Box {
             let mut tagged = ob_opt.clone();
             tagged.tag = tag.clone();
             let ob = build_outbound_graceful(&tagged, &protocol_ctx);
+            monitoring.register_outbound_tag(&tag);
             registry.insert_outbound(tag, ob);
         }
 

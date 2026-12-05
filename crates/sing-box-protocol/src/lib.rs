@@ -4,6 +4,7 @@ pub mod context;
 pub mod endpoint;
 pub mod group;
 pub mod inbound;
+pub mod juicity;
 pub mod naive;
 pub mod outbound_core;
 pub mod outbound_ext;
@@ -35,6 +36,7 @@ use crate::inbound::{
     ShadowTlsInbound, SnellInbound, SocksInbound, SshInbound, SudokuInbound, TailcatInbound,
     TrustTunnelInbound, TuicInbound, TunInbound, VLESSInbound, VMessInbound,
 };
+use crate::juicity::{JuicityInbound, JuicityOutbound};
 use crate::naive::{NaiveInbound, NaiveOutbound};
 use crate::outbound_core::{
     AnyTlsOutbound, BlockOutbound, BridgeOutbound, DirectOutbound, HttpOutbound, Hysteria2Outbound,
@@ -70,6 +72,7 @@ pub fn outbound_dependencies(opt: &OutboundOption) -> Vec<String> {
         OutboundSpecific::Hysteria(o) => push_non_empty(&o.dialer.detour),
         OutboundSpecific::Hysteria2(o) => push_non_empty(&o.dialer.detour),
         OutboundSpecific::TUIC(o) => push_non_empty(&o.dialer.detour),
+        OutboundSpecific::Juicity(o) => push_non_empty(&o.dialer.detour),
         OutboundSpecific::AnyTLS(o) => push_non_empty(&o.dialer.detour),
         OutboundSpecific::ShadowTLS(o) => push_non_empty(&o.dialer.detour),
         OutboundSpecific::Snell(o) => push_non_empty(&o.dialer.detour),
@@ -219,6 +222,9 @@ pub fn build_inbound(opt: &InboundOption, ctx: &ProtocolContext) -> Result<Arc<d
             Ok(Hysteria2Inbound::from_options(tag, (**o).clone(), ctx.clone())?)
         }
         InboundSpecific::TUIC(o) => Ok(TuicInbound::from_options(tag, (**o).clone(), ctx.clone())?),
+        InboundSpecific::Juicity(o) => {
+            Ok(JuicityInbound::from_options(tag, (**o).clone(), ctx.clone())?)
+        }
         InboundSpecific::AnyTLS(o) => {
             Ok(AnyTlsInbound::from_options(tag, (**o).clone(), ctx.clone())?)
         }
@@ -269,6 +275,7 @@ fn build_outbound_eager(
         OutboundSpecific::Hysteria(o) => Ok(HysteriaOutbound::from_options(tag, o, ctx)?),
         OutboundSpecific::Hysteria2(o) => Ok(Hysteria2Outbound::from_options(tag, o, ctx)?),
         OutboundSpecific::TUIC(o) => Ok(TuicOutbound::from_options(tag, o, ctx)?),
+        OutboundSpecific::Juicity(o) => Ok(JuicityOutbound::from_options(tag, o, ctx)?),
         OutboundSpecific::AnyTLS(o) => Ok(AnyTlsOutbound::from_options(tag, o, ctx)?),
         OutboundSpecific::ShadowTLS(o) => Ok(ShadowTlsOutbound::from_options(tag, o, ctx)?),
         OutboundSpecific::Snell(o) => Ok(SnellOutbound::from_options(tag, o, ctx)?),

@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use bytes::{Buf, Bytes, BytesMut};
@@ -14,7 +15,7 @@ use http::{Request, Response, StatusCode};
 use parking_lot::Mutex;
 use sing::{AsyncStream, BoxStream, CancelToken, Dialer, Socksaddr, TlsClientConnector};
 use sing_box_option::transport::{
-    V2RayXDriveOptions, V2RayXHTTPBaseOptions, V2RayXHTTPOptions,
+    V2RayXDriveOptions, V2RayXHTTPBaseOptions, V2RayXHTTPOptions, V2RayXHTTPXmuxOptions,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
@@ -129,11 +130,260 @@ pub fn validate_request_xpadding(req: &Request<h2::RecvStream>, base_opts: &V2Ra
     }
 }
 
-async fn open_h2_sender(
+const XMUX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const XMUX_KEEP_LAST_TIMEOUT: Duration = Duration::from_secs(300);
+
+struct PooledH2Client {
+    sender: h2::client::SendRequest<Bytes>,
+    scheme: &'static str,
+    created_at: Instant,
+    max_reusable: Duration,
+    requests_used: AtomicUsize,
+    max_requests: usize,
+    active_streams: Arc<AtomicUsize>,
+    last_used: Arc<Mutex<Instant>>,
+    dead: Arc<AtomicBool>,
+}
+
+impl PooledH2Client {
+    fn is_usable(&self, now: Instant) -> bool {
+        if self.dead.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.max_reusable.is_zero() && now.duration_since(self.created_at) >= self.max_reusable
+        {
+            return false;
+        }
+        if self.max_requests > 0 && self.requests_used.load(Ordering::Relaxed) >= self.max_requests
+        {
+            return false;
+        }
+        true
+    }
+}
+
+pub struct XmuxLease {
+    active_streams: Arc<AtomicUsize>,
+    last_used: Arc<Mutex<Instant>>,
+}
+
+impl Drop for XmuxLease {
+    fn drop(&mut self) {
+        self.active_streams.fetch_sub(1, Ordering::AcqRel);
+        *self.last_used.lock() = Instant::now();
+    }
+}
+
+struct XmuxGuardedStream {
+    inner: BoxStream,
+    _leases: Vec<XmuxLease>,
+}
+
+impl AsyncRead for XmuxGuardedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for XmuxGuardedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+impl AsyncStream for XmuxGuardedStream {
+    fn local_addr(&self) -> io::Result<Socksaddr> {
+        self.inner.local_addr()
+    }
+    fn remote_addr(&self) -> io::Result<Socksaddr> {
+        self.inner.remote_addr()
+    }
+}
+
+/// Shared HTTP/2 connection pool (`XmuxManager` in `transport/v2rayxhttp/mux.go` `31966360f` parity).
+/// Shares 3 HTTP/2 connections by default when `xmux` is unset or empty, matching Xray.
+pub struct XHttpXmuxPool {
+    cfg: V2RayXHTTPXmuxOptions,
+    clients: Mutex<Vec<Arc<PooledH2Client>>>,
+    dial_gate: tokio::sync::Mutex<()>,
+}
+
+impl XHttpXmuxPool {
+    pub fn new(xmux: Option<&V2RayXHTTPXmuxOptions>) -> Arc<Self> {
+        let cfg = match xmux {
+            Some(x) if *x != V2RayXHTTPXmuxOptions::default() => x.clone(),
+            _ => V2RayXHTTPXmuxOptions {
+                max_connections: sing_box_option::badoption::XrayRange::new(3, 3),
+                h_max_request_times: sing_box_option::badoption::XrayRange::new(600, 900),
+                h_max_reusable_secs: sing_box_option::badoption::XrayRange::new(1800, 3000),
+                ..Default::default()
+            },
+        };
+        Arc::new(Self {
+            cfg,
+            clients: Mutex::new(Vec::new()),
+            dial_gate: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    pub fn clear(&self) {
+        self.clients.lock().clear();
+    }
+
+    fn prune_locked(&self, list: &mut Vec<Arc<PooledH2Client>>, now: Instant) {
+        list.retain(|c| c.is_usable(now));
+        // Find most recently used idle client (`hXmuxKeep` vs `hXmuxIdle`)
+        let newest_idle_idx = list
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.active_streams.load(Ordering::Acquire) == 0)
+            .max_by_key(|(_, c)| *c.last_used.lock())
+            .map(|(idx, _)| idx);
+        let mut idx = 0usize;
+        list.retain(|c| {
+            let keep_timeout = if Some(idx) == newest_idle_idx {
+                XMUX_KEEP_LAST_TIMEOUT
+            } else {
+                XMUX_IDLE_TIMEOUT
+            };
+            idx += 1;
+            if c.active_streams.load(Ordering::Acquire) > 0 {
+                return true;
+            }
+            let idle_for = now.saturating_duration_since(*c.last_used.lock());
+            idle_for < keep_timeout
+        });
+    }
+
+    fn try_pick_existing(&self) -> Option<(h2::client::SendRequest<Bytes>, &'static str, XmuxLease, bool)> {
+        let now = Instant::now();
+        let mut list = self.clients.lock();
+        self.prune_locked(&mut list, now);
+
+        let max_conns = self.cfg.max_connections.sample().max(0) as usize;
+        let max_conc = self.cfg.max_concurrency.sample().max(0) as usize;
+
+        if max_conns > 0 {
+            // If we have fewer than `max_conns` and every existing client already carries >= 1 stream,
+            // signal `need_more = true` so we grow up to `max_conns` (3 by default) under load!
+            if list.len() < max_conns
+                && list
+                    .iter()
+                    .all(|c| c.active_streams.load(Ordering::Acquire) > 0)
+            {
+                return None;
+            }
+            let best = list
+                .iter()
+                .min_by_key(|c| c.active_streams.load(Ordering::Acquire))?
+                .clone();
+            best.requests_used.fetch_add(1, Ordering::Relaxed);
+            best.active_streams.fetch_add(1, Ordering::AcqRel);
+            *best.last_used.lock() = now;
+            return Some((
+                best.sender.clone(),
+                best.scheme,
+                XmuxLease {
+                    active_streams: Arc::clone(&best.active_streams),
+                    last_used: Arc::clone(&best.last_used),
+                },
+                false,
+            ));
+        }
+
+        let eff_conc = max_conc.max(1);
+        let candidate = list
+            .iter()
+            .find(|c| c.active_streams.load(Ordering::Acquire) < eff_conc)?
+            .clone();
+        candidate.requests_used.fetch_add(1, Ordering::Relaxed);
+        candidate.active_streams.fetch_add(1, Ordering::AcqRel);
+        *candidate.last_used.lock() = now;
+        Some((
+            candidate.sender.clone(),
+            candidate.scheme,
+            XmuxLease {
+                active_streams: Arc::clone(&candidate.active_streams),
+                last_used: Arc::clone(&candidate.last_used),
+            },
+            false,
+        ))
+    }
+
+    async fn acquire(
+        &self,
+        cancel: &CancelToken,
+        dialer: &Arc<dyn Dialer>,
+        dest: &Socksaddr,
+        tls: Option<&Arc<dyn TlsClientConnector>>,
+    ) -> io::Result<(h2::client::SendRequest<Bytes>, &'static str, XmuxLease)> {
+        if let Some((sender, scheme, lease, _)) = self.try_pick_existing() {
+            if sender.clone().ready().await.is_ok() {
+                return Ok((sender, scheme, lease));
+            }
+            drop(lease);
+        }
+
+        let _guard = self.dial_gate.lock().await;
+        if let Some((sender, scheme, lease, _)) = self.try_pick_existing() {
+            if sender.clone().ready().await.is_ok() {
+                return Ok((sender, scheme, lease));
+            }
+            drop(lease);
+        }
+
+        let dead = Arc::new(AtomicBool::new(false));
+        let (sender, scheme) = open_h2_sender_tracked(cancel, dialer, dest, tls, Arc::clone(&dead)).await?;
+        let now = Instant::now();
+        let max_reusable = Duration::from_secs(self.cfg.h_max_reusable_secs.sample().max(0) as u64);
+        let max_requests = self.cfg.h_max_request_times.sample().max(0) as usize;
+        let active_streams = Arc::new(AtomicUsize::new(1));
+        let last_used = Arc::new(Mutex::new(now));
+        let client = Arc::new(PooledH2Client {
+            sender: sender.clone(),
+            scheme,
+            created_at: now,
+            max_reusable,
+            requests_used: AtomicUsize::new(1),
+            max_requests,
+            active_streams: Arc::clone(&active_streams),
+            last_used: Arc::clone(&last_used),
+            dead,
+        });
+        self.clients.lock().push(client);
+        Ok((
+            sender,
+            scheme,
+            XmuxLease {
+                active_streams,
+                last_used,
+            },
+        ))
+    }
+}
+
+async fn open_h2_sender_tracked(
     cancel: &CancelToken,
     dialer: &Arc<dyn Dialer>,
     dest: &Socksaddr,
     tls: Option<&Arc<dyn TlsClientConnector>>,
+    dead: Arc<AtomicBool>,
 ) -> io::Result<(h2::client::SendRequest<Bytes>, &'static str)> {
     let tcp = dialer.dial_stream(cancel, dest).await?;
     let (io_stream, scheme): (BoxStream, &'static str) = if let Some(tls_conn) = tls {
@@ -147,6 +397,7 @@ async fn open_h2_sender(
         .map_err(|e| io::Error::other(format!("XHTTP H2 handshake failed: {e}")))?;
     tokio::spawn(async move {
         let _ = conn.await;
+        dead.store(true, Ordering::Release);
     });
     Ok((sender, scheme))
 }
@@ -157,7 +408,8 @@ pub type XHttpDownloadEndpoint = (
     Option<Arc<dyn TlsClientConnector>>,
 );
 
-/// Dials an XHTTP stream (`stream-one`, `stream-up`, `packet-up`, or `auto`).
+/// Dials an XHTTP stream (`stream-one`, `stream-up`, `packet-up`, or `auto`), sharing HTTP/2
+/// connections via `xmux_pool` when provided (`31966360f` parity).
 pub async fn dial_xhttp(
     cancel: &CancelToken,
     dialer: &Arc<dyn Dialer>,
@@ -167,6 +419,55 @@ pub async fn dial_xhttp(
     default_host: &str,
     opts: &V2RayXHTTPOptions,
 ) -> io::Result<BoxStream> {
+    dial_xhttp_pooled(
+        cancel,
+        dialer,
+        dest,
+        tls,
+        download_dialer,
+        default_host,
+        opts,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn dial_xhttp_pooled(
+    cancel: &CancelToken,
+    dialer: &Arc<dyn Dialer>,
+    dest: &Socksaddr,
+    tls: Option<&Arc<dyn TlsClientConnector>>,
+    download_dialer: Option<&XHttpDownloadEndpoint>,
+    default_host: &str,
+    opts: &V2RayXHTTPOptions,
+    xmux_pool: Option<&Arc<XHttpXmuxPool>>,
+    dl_xmux_pool: Option<&Arc<XHttpXmuxPool>>,
+) -> io::Result<BoxStream> {
+    let acquire_h2 = |pool: Option<&Arc<XHttpXmuxPool>>,
+                      d: Arc<dyn Dialer>,
+                      dst: Socksaddr,
+                      t: Option<Arc<dyn TlsClientConnector>>| {
+        let pool_cloned = pool.cloned();
+        async move {
+            if let Some(p) = pool_cloned {
+                let (s, sch, l) = p.acquire(cancel, &d, &dst, t.as_ref()).await?;
+                Ok::<_, io::Error>((s, sch, Some(l)))
+            } else {
+                let (s, sch) = open_h2_sender_tracked(
+                    cancel,
+                    &d,
+                    &dst,
+                    t.as_ref(),
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await?;
+                Ok((s, sch, None))
+            }
+        }
+    };
+
     let effective_mode = match opts.mode.as_str() {
         "" | "auto" => {
             if opts.download.is_some() {
@@ -189,7 +490,13 @@ pub async fn dial_xhttp(
     let norm_query = opts.base.normalized_query();
 
     if effective_mode == "stream-one" {
-        let (mut sender, scheme) = open_h2_sender(cancel, dialer, dest, tls).await?;
+        let (mut sender, scheme, lease) = acquire_h2(
+            xmux_pool,
+            Arc::clone(dialer),
+            dest.clone(),
+            tls.cloned(),
+        )
+        .await?;
         let base_uri = if norm_query.is_empty() {
             format!("{scheme}://{host}{norm_path}")
         } else {
@@ -214,21 +521,37 @@ pub async fn dial_xhttp(
         if !resp.status().is_success() {
             return Err(io::Error::other(format!("XHTTP status {}", resp.status())));
         }
-        return Ok(Box::new(RawH2DataStream::new(send_stream, resp.into_body())));
+        let raw: BoxStream = Box::new(RawH2DataStream::new(send_stream, resp.into_body()));
+        return Ok(match lease {
+            Some(l) => Box::new(XmuxGuardedStream {
+                inner: raw,
+                _leases: vec![l],
+            }),
+            None => raw,
+        });
     }
 
     // `stream-up` & `packet-up`: split downlink GET + uplink POST/packet-POST with session UUID
     let session_id = Uuid::new_v4().to_string();
-    let (dl_dialer, dl_dest, dl_tls, dl_base) = match (&opts.download, download_dialer) {
-        (Some(dl_cfg), Some((dd, d_addr, d_tls))) => (dd, d_addr, d_tls.as_ref(), &dl_cfg.base),
-        _ => (dialer, dest, tls, &opts.base),
+    let (dl_dialer, dl_dest, dl_tls, dl_base, eff_dl_pool) = match (&opts.download, download_dialer)
+    {
+        (Some(dl_cfg), Some((dd, d_addr, d_tls))) => {
+            (dd, d_addr, d_tls.as_ref(), &dl_cfg.base, dl_xmux_pool)
+        }
+        _ => (dialer, dest, tls, &opts.base, xmux_pool),
     };
     let dl_host = if !dl_base.host.is_empty() {
         dl_base.host.as_str()
     } else {
         host
     };
-    let (mut dl_sender, dl_scheme) = open_h2_sender(cancel, dl_dialer, dl_dest, dl_tls).await?;
+    let (mut dl_sender, dl_scheme, dl_lease) = acquire_h2(
+        eff_dl_pool,
+        Arc::clone(dl_dialer),
+        dl_dest.clone(),
+        dl_tls.cloned(),
+    )
+    .await?;
     let dl_uri_raw = format!(
         "{dl_scheme}://{dl_host}{}{session_id}",
         dl_base.normalized_path()
@@ -256,7 +579,20 @@ pub async fn dial_xhttp(
     }
     let dl_body = dl_resp.into_body();
 
-    let (mut ul_sender, ul_scheme) = open_h2_sender(cancel, dialer, dest, tls).await?;
+    let (mut ul_sender, ul_scheme, ul_lease) = acquire_h2(
+        xmux_pool,
+        Arc::clone(dialer),
+        dest.clone(),
+        tls.cloned(),
+    )
+    .await?;
+    let mut leases = Vec::new();
+    if let Some(l) = dl_lease {
+        leases.push(l);
+    }
+    if let Some(l) = ul_lease {
+        leases.push(l);
+    }
     if effective_mode == "stream-up" {
         let ul_uri_raw = format!("{ul_scheme}://{host}{norm_path}{session_id}");
         let mut ul_rb = Request::builder().method("POST");
@@ -274,7 +610,15 @@ pub async fn dial_xhttp(
         tokio::spawn(async move {
             let _ = ul_resp.await;
         });
-        return Ok(Box::new(RawH2DataStream::new(ul_send, dl_body)));
+        let raw: BoxStream = Box::new(RawH2DataStream::new(ul_send, dl_body));
+        return Ok(if leases.is_empty() {
+            raw
+        } else {
+            Box::new(XmuxGuardedStream {
+                inner: raw,
+                _leases: leases,
+            })
+        });
     }
 
     // `packet-up`: sequenced per-chunk POST/GET requests
@@ -321,13 +665,21 @@ pub async fn dial_xhttp(
         }
     });
 
-    Ok(Box::new(PacketUpClientStream {
+    let raw: BoxStream = Box::new(PacketUpClientStream {
         tx: pkt_tx,
         recv: dl_body,
         rx_buf: BytesMut::with_capacity(16384),
         max_post: opts.base.sc_max_each_post_bytes.sample().clamp(1024, 1_000_000) as usize,
         eof: false,
-    }))
+    });
+    Ok(if leases.is_empty() {
+        raw
+    } else {
+        Box::new(XmuxGuardedStream {
+            inner: raw,
+            _leases: leases,
+        })
+    })
 }
 
 struct PacketUpClientStream {

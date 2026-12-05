@@ -21,7 +21,7 @@ use sing_box_common::adapter::{
     Endpoint, InboundContext, Lifecycle, Outbound, OutboundGroup, OutboundManager, ProxyStatus,
     StartStage,
 };
-use sing_box_common::monitoring::{DEFAULT_URLTEST_URL, MonitoringHub};
+use sing_box_common::monitoring::{DEFAULT_URLTEST_URL, MonitoringHub, TIMEOUT_DELAY};
 use sing_box_option::constant::{
     TYPE_BALANCER, TYPE_FALLBACK, TYPE_HINVALID_CONFIG, TYPE_HLAZY, TYPE_SELECTOR, TYPE_URLTEST,
 };
@@ -678,7 +678,7 @@ impl UrlTestOutbound {
                 return None;
             }
             self.monitoring
-                .history(m)
+                .confirmed_history(&self.tag, m)
                 .filter(|h| h.is_alive())
                 .map(|h| h.delay_ms)
         };
@@ -900,6 +900,7 @@ impl OutboundGroup for UrlTestOutbound {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BalancerStrategy {
     LowestDelay,
+    Pool,
     Random,
     RoundRobin,
     ConsistentHashing,
@@ -909,6 +910,7 @@ enum BalancerStrategy {
 impl BalancerStrategy {
     fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "pool" => Self::Pool,
             "random" => Self::Random,
             "round-robin" | "round_robin" | "rr" => Self::RoundRobin,
             "consistent-hashing" | "consistent_hashing" | "hash" => Self::ConsistentHashing,
@@ -920,11 +922,26 @@ impl BalancerStrategy {
     fn as_str(self) -> &'static str {
         match self {
             Self::LowestDelay => "lowest-delay",
+            Self::Pool => "pool",
             Self::Random => "random",
             Self::RoundRobin => "round-robin",
             Self::ConsistentHashing => "consistent-hashing",
             Self::StickySessions => "sticky-sessions",
         }
+    }
+}
+
+/// Effective score `delay + jitter_weight * jitter` capped strictly below `TIMEOUT_DELAY`
+/// (`protocol/group/balancer/h_jitter.go:withJitter` `a558b3846` parity).
+pub fn score_with_jitter(delay_ms: u16, jitter_ms: u16, weight: f64) -> u16 {
+    if weight <= 0.0 || jitter_ms == 0 || delay_ms == 0 || delay_ms == TIMEOUT_DELAY {
+        return delay_ms;
+    }
+    let score = (delay_ms as f64) + weight * (jitter_ms as f64);
+    if score >= (TIMEOUT_DELAY as f64) {
+        TIMEOUT_DELAY - 1
+    } else {
+        score as u16
     }
 }
 
@@ -936,9 +953,11 @@ pub struct BalancerOutbound {
     tolerance: u16,
     tolerance_ratio: f64,
     delay_acceptable_ratio: f64,
+    jitter_weight: f64,
     ttl: Duration,
     max_retry: usize,
     pool_size: usize,
+    raw_pool: i32,
     sticky_fields: Vec<String>,
     interrupt_exist: bool,
     interrupt_external: AtomicBool,
@@ -1059,9 +1078,11 @@ impl BalancerOutbound {
             tolerance: opts.tolerance,
             tolerance_ratio: opts.tolerance_ratio,
             delay_acceptable_ratio: opts.delay_acceptable_ratio,
+            jitter_weight: opts.jitter_weight,
             ttl,
             max_retry,
             pool_size,
+            raw_pool: opts.pool,
             sticky_fields: opts.sticky_hash.to_vec(),
             interrupt_exist: opts.interrupt_exist_connections,
             interrupt_external: AtomicBool::new(false),
@@ -1093,6 +1114,13 @@ impl BalancerOutbound {
         ((best as f64 * ratio) as u16).saturating_add(self.tolerance.max(25))
     }
 
+    /// Reports whether this balancer routes every connection through one member at a time:
+    /// `lowest-delay`, or `pool` with `pool == 1` (`Balancer.SendsThroughOne` `a558b3846` parity).
+    pub fn sends_through_one(&self) -> bool {
+        self.strategy == BalancerStrategy::LowestDelay
+            || (self.strategy == BalancerStrategy::Pool && self.raw_pool == 1)
+    }
+
     fn classify_members(&self) -> (Vec<(String, u16)>, Vec<String>) {
         let mut measured: Vec<(String, u16)> = Vec::new();
         let mut unmeasured: Vec<String> = Vec::new();
@@ -1106,9 +1134,10 @@ impl BalancerOutbound {
             if out.outbound_type() == TYPE_HINVALID_CONFIG {
                 continue;
             }
-            match self.monitoring.history(m) {
+            match self.monitoring.confirmed_history(&self.tag, m) {
                 Some(h) if h.is_alive() => {
-                    measured.push((m.clone(), h.delay_ms));
+                    let scored = score_with_jitter(h.delay_ms, h.jitter_ms, self.jitter_weight);
+                    measured.push((m.clone(), scored));
                 }
                 Some(_) => {
                     // Tested and failed/timed out (`delay_ms == TIMEOUT_DELAY` or `error.is_some()`): exclude
@@ -1150,7 +1179,7 @@ impl BalancerOutbound {
 
         if next != current {
             *self.shown_member.write() = next.clone();
-            if self.strategy == BalancerStrategy::LowestDelay && !current.is_empty() {
+            if self.sends_through_one() && !current.is_empty() {
                 if self.should_interrupt() {
                     self.interrupt_group.interrupt_all(false, false);
                 }
@@ -1254,8 +1283,14 @@ impl BalancerOutbound {
             return ordered;
         }
         let primary_idx = match self.strategy {
-            BalancerStrategy::LowestDelay => {
-                pool.iter().position(|t| t == &rep).unwrap_or(0)
+            BalancerStrategy::LowestDelay => pool.iter().position(|t| t == &rep).unwrap_or(0),
+            BalancerStrategy::Pool => {
+                if self.raw_pool == 1 {
+                    0
+                } else {
+                    let key = self.hash_ctx(ctx, dest);
+                    (key as usize) % pool.len()
+                }
             }
             BalancerStrategy::Random => rand::thread_rng().gen_range(0..pool.len()),
             BalancerStrategy::RoundRobin => {
@@ -1319,7 +1354,7 @@ impl Dialer for BalancerOutbound {
             };
             match attempt {
                 Ok(s) => {
-                    if self.strategy == BalancerStrategy::LowestDelay {
+                    if self.sends_through_one() {
                         *self.shown_member.write() = tag;
                     }
                     return wrap_stream_with_ticket(s, interrupt, ticket);
@@ -1352,7 +1387,7 @@ impl Dialer for BalancerOutbound {
             };
             match attempt {
                 Ok(p) => {
-                    if self.strategy == BalancerStrategy::LowestDelay {
+                    if self.sends_through_one() {
                         *self.shown_member.write() = tag;
                     }
                     return wrap_packet_with_ticket(p, interrupt, ticket);
@@ -1421,7 +1456,7 @@ impl Outbound for BalancerOutbound {
             };
             match attempt {
                 Ok(s) => {
-                    if self.strategy == BalancerStrategy::LowestDelay {
+                    if self.sends_through_one() {
                         *self.shown_member.write() = tag;
                     }
                     return wrap_stream_with_ticket(s, interrupt, ticket);
@@ -1454,7 +1489,7 @@ impl Outbound for BalancerOutbound {
             };
             match attempt {
                 Ok(p) => {
-                    if self.strategy == BalancerStrategy::LowestDelay {
+                    if self.sends_through_one() {
                         *self.shown_member.write() = tag;
                     }
                     return wrap_packet_with_ticket(p, interrupt, ticket);
@@ -1484,7 +1519,7 @@ impl OutboundGroup for BalancerOutbound {
     }
 
     fn is_spreading_balancer(&self) -> bool {
-        self.strategy != BalancerStrategy::LowestDelay
+        !self.sends_through_one()
     }
 
     fn balancer_strategy_name(&self) -> Option<&str> {
@@ -2283,9 +2318,11 @@ mod tests {
             tolerance: 0,
             tolerance_ratio: 0.0,
             delay_acceptable_ratio: 2.0,
+            jitter_weight: 0.0,
             ttl: Duration::from_secs(600),
             max_retry: BalancerOutbound::resolve_max_retry(strategy, max_retry),
             pool_size: 3,
+            raw_pool: 3,
             sticky_fields: Vec::new(),
             interrupt_exist: false,
             interrupt_external: AtomicBool::new(false),
@@ -2367,5 +2404,54 @@ mod tests {
                 assert_eq!(&before[&ctx.domain], tag, "healthy site moved for {}", ctx.domain);
             }
         }
+    }
+
+    #[test]
+    fn test_balancer_jitter_weight_and_sends_through_one() {
+        // `a` has lower raw delay (90ms) but huge jitter (80ms -> score 90 + 2*80 = 250ms);
+        // `b` has steady 110ms delay and 5ms jitter (-> score 120ms), so `b` wins!
+        let (mut balancer, monitoring) = make_tested_consistent_hash_balancer(0);
+        balancer.strategy = BalancerStrategy::LowestDelay;
+        balancer.jitter_weight = 2.0;
+        assert!(balancer.sends_through_one());
+        assert!(!balancer.is_spreading_balancer());
+
+        monitoring.record_history(
+            "a",
+            sing_box_common::monitoring::URLTestHistory {
+                timestamp_unix_ms: 1_000,
+                delay_ms: 90,
+                jitter_ms: 80,
+                ..Default::default()
+            },
+        );
+        monitoring.record_history(
+            "b",
+            sing_box_common::monitoring::URLTestHistory {
+                timestamp_unix_ms: 1_000,
+                delay_ms: 110,
+                jitter_ms: 5,
+                ..Default::default()
+            },
+        );
+        monitoring.record_history(
+            "c",
+            sing_box_common::monitoring::URLTestHistory {
+                timestamp_unix_ms: 1_000,
+                delay_ms: 200,
+                jitter_ms: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(balancer.now_selected(), "b");
+
+        // `pool` of 1 slot also reports `sends_through_one() == true` (`a558b3846`)
+        balancer.strategy = BalancerStrategy::Pool;
+        balancer.raw_pool = 1;
+        balancer.pool_size = 1;
+        assert!(balancer.sends_through_one());
+        balancer.raw_pool = 2;
+        balancer.pool_size = 2;
+        assert!(!balancer.sends_through_one());
     }
 }
