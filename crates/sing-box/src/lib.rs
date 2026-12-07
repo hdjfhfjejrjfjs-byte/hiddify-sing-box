@@ -1564,4 +1564,108 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[tokio::test]
+    async fn test_h_clash_api_close_resets_keepalive_and_websocket_for_immediate_rebind() {
+        let clash_port = free_port().await;
+        let cfg = serde_json::json!({
+            "outbounds": [{ "type": "direct", "tag": "direct" }],
+            "experimental": {
+                "clash_api": {
+                    "external_controller": format!("127.0.0.1:{clash_port}"),
+                    "secret": "test-secret"
+                }
+            }
+        });
+
+        let opts1 = Options::from_jsonc_str(&cfg.to_string()).unwrap();
+        let b1 = Box::new(opts1).unwrap();
+        b1.start().await.unwrap();
+        let caddr = b1.clash_api().unwrap().bound_addr().unwrap();
+
+        // 1. Open a persistent HTTP/1.1 keep-alive connection (like ClashConnectionsClient)
+        let mut keepalive = TcpStream::connect(caddr).await.unwrap();
+        let req = format!(
+            "GET /connections HTTP/1.1\r\nHost: {caddr}\r\nAuthorization: Bearer test-secret\r\nConnection: keep-alive\r\n\r\n"
+        );
+        keepalive.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let n = tokio::time::timeout(Duration::from_secs(2), keepalive.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200"),
+            "expected 200 OK on keep-alive /connections, got: {resp_str}"
+        );
+
+        // 2. Open an active WebSocket stream to /connections and leave it connected
+        let mut ws_tcp = TcpStream::connect(caddr).await.unwrap();
+        let ws_req = format!(
+            "GET /connections?token=test-secret HTTP/1.1\r\n\
+             Host: {caddr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ws_tcp.write_all(ws_req.as_bytes()).await.unwrap();
+        let n_ws = tokio::time::timeout(Duration::from_secs(2), ws_tcp.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let ws_str = String::from_utf8_lossy(&buf[..n_ws]);
+        assert!(
+            ws_str.starts_with("HTTP/1.1 101"),
+            "expected 101 Switching Protocols on /connections WS, got: {ws_str}"
+        );
+
+        // 3. Close Box #1 while BOTH keep-alive & WebSocket clients are still open;
+        //    must finish promptly without hanging and reset server PCBs.
+        let started_close = std::time::Instant::now();
+        b1.close().await.unwrap();
+        assert!(
+            started_close.elapsed() < Duration::from_millis(450),
+            "ClashApiServer::close() took too long with active keep-alive/WS: {:?}",
+            started_close.elapsed()
+        );
+
+        // 4. Verify the keep-alive peer sees immediate EOF or ConnectionReset (server PCB gone)
+        let mut probe = [0u8; 16];
+        let peer_res = tokio::time::timeout(Duration::from_millis(300), keepalive.read(&mut probe))
+            .await
+            .expect("keep-alive client must observe close/reset promptly");
+        match peer_res {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            other => panic!("expected EOF or ConnectionReset on closed keep-alive, got {other:?}"),
+        }
+
+        // 5. Immediately rebind the exact same port in a fresh Box #2 (even before clients drop)
+        let opts2 = Options::from_jsonc_str(&cfg.to_string()).unwrap();
+        let b2 = Box::new(opts2).unwrap();
+        b2.start().await.expect("immediate Clash API rebind must succeed without EADDRINUSE");
+        let caddr2 = b2.clash_api().unwrap().bound_addr().unwrap();
+        assert_eq!(caddr2.port(), clash_port);
+
+        let mut verify = TcpStream::connect(caddr2).await.unwrap();
+        let vreq = format!(
+            "GET /version HTTP/1.1\r\nHost: {caddr2}\r\nAuthorization: Bearer test-secret\r\nConnection: close\r\n\r\n"
+        );
+        verify.write_all(vreq.as_bytes()).await.unwrap();
+        let n2 = tokio::time::timeout(Duration::from_secs(2), verify.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n2]).starts_with("HTTP/1.1 200"));
+
+        drop(ws_tcp);
+        drop(keepalive);
+        b2.close().await.unwrap();
+    }
 }

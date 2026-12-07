@@ -4,7 +4,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{Request, Response, StatusCode};
@@ -17,6 +17,8 @@ use sing::CancelToken;
 use sing_box_option::V2RayAPIOptions;
 use sing_box_route::ConnectionManager;
 use tokio::net::TcpListener;
+
+use crate::clashapi::ResetOnDropStream;
 
 pub struct V2RayApiServer {
     listen_addr: String,
@@ -65,6 +67,8 @@ impl V2RayApiServer {
                     r = listener.accept() => r,
                 };
                 let Ok((tcp, _)) = acc else { break };
+                let _ = tcp.set_nodelay(true);
+                let wrapped = ResetOnDropStream::new(tcp, tok.clone());
                 let mgr_c = Arc::clone(&mgr);
                 tokio::spawn(async move {
                     let svc = service_fn(move |req: Request<Incoming>| {
@@ -72,7 +76,7 @@ impl V2RayApiServer {
                         async move { handle_grpc_stats(req, m, started_at).await }
                     });
                     let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                        .serve_connection(TokioIo::new(tcp), svc)
+                        .serve_connection(TokioIo::new(wrapped), svc)
                         .await;
                 });
             }
@@ -84,9 +88,16 @@ impl V2RayApiServer {
     pub async fn close(&self) {
         self.cancel.lock().cancel();
         let task = self.serve_task.lock().take();
-        if let Some(h) = task {
-            let _ = h.await;
+        if let Some(mut h) = task {
+            if tokio::time::timeout(Duration::from_millis(500), &mut h)
+                .await
+                .is_err()
+            {
+                h.abort();
+                let _ = h.await;
+            }
         }
+        *self.bound_addr.lock() = None;
     }
 }
 

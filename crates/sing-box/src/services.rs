@@ -339,6 +339,7 @@ pub struct HttpControlBoxService {
     outbound_manager: Arc<dyn OutboundManager>,
     conn_mgr: Arc<ConnectionManager>,
     cancel: Mutex<CancelToken>,
+    serve_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl HttpControlBoxService {
@@ -357,6 +358,7 @@ impl HttpControlBoxService {
             outbound_manager,
             conn_mgr,
             cancel: Mutex::new(CancelToken::new()),
+            serve_task: Mutex::new(None),
         })
     }
 }
@@ -401,18 +403,30 @@ impl Lifecycle for HttpControlBoxService {
                 }),
             );
 
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
+        let wrapped = crate::clashapi::ResetOnShutdownListener::new(listener, tok.clone());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(wrapped, app)
                 .with_graceful_shutdown(async move {
                     tok.cancelled().await;
                 })
                 .await;
         });
+        *self.serve_task.lock() = Some(handle);
         Ok(())
     }
 
     async fn close(&self) -> io::Result<()> {
         self.cancel.lock().cancel();
+        let task = self.serve_task.lock().take();
+        if let Some(mut h) = task {
+            if tokio::time::timeout(std::time::Duration::from_millis(500), &mut h)
+                .await
+                .is_err()
+            {
+                h.abort();
+                let _ = h.await;
+            }
+        }
         Ok(())
     }
 }

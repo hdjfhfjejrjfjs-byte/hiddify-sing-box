@@ -1,10 +1,13 @@
 //! Pure-Rust Clash REST + WebSocket API controller (`experimental/clashapi`) powered by `axum`.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
@@ -24,9 +27,131 @@ use sing_box_common::log::{LogLevel, ObservableLogFactory};
 use sing_box_common::monitoring::MonitoringHub;
 use sing_box_option::ClashAPIOptions;
 use sing_box_route::{BoxRouter, ConnectionManager};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 
 use crate::cachefile::CacheFile;
+
+/// Accepted TCP stream wrapper that aborts in-flight I/O and applies `SO_LINGER(0)` (TCP `RST`)
+/// when the owning API server is shutting down.
+///
+/// On server-initiated shutdown, active HTTP/1.1 keep-alive or WebSocket connections closed
+/// with `FIN` leave server-side `TIME_WAIT` / `FIN_WAIT_2` PCBs on the API port. On macOS XNU,
+/// a `root`-owned `TIME_WAIT` PCB left by `AdminBgService` blocks an unprivileged foreground
+/// core (`UID != 0`) from rebinding the same port with `EADDRINUSE` even with `SO_REUSEADDR`.
+/// During normal operation (`!shutdown.is_cancelled()`), standard TCP `FIN` close is preserved.
+pub(crate) struct ResetOnDropStream {
+    inner: TcpStream,
+    shutdown: CancelToken,
+    shutdown_fut: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+}
+
+impl ResetOnDropStream {
+    pub(crate) fn new(inner: TcpStream, shutdown: CancelToken) -> Self {
+        let tok = shutdown.clone();
+        Self {
+            inner,
+            shutdown,
+            shutdown_fut: Box::pin(async move {
+                tok.cancelled().await;
+            }),
+        }
+    }
+
+    #[allow(deprecated)]
+    fn enable_reset_on_close(&self) {
+        // `SO_LINGER { l_onoff: 1, l_linger: 0 }` never blocks on drop: it aborts the
+        // connection immediately with TCP `RST` and destroys the PCB with zero `TIME_WAIT`.
+        let _ = self.inner.set_linger(Some(Duration::ZERO));
+    }
+
+    fn abort_error(&self) -> io::Error {
+        self.enable_reset_on_close();
+        io::Error::new(io::ErrorKind::ConnectionAborted, "api server shutting down")
+    }
+}
+
+impl AsyncRead for ResetOnDropStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.shutdown.is_cancelled() || self.shutdown_fut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(self.abort_error()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ResetOnDropStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.shutdown.is_cancelled() {
+            return Poll::Ready(Err(self.abort_error()));
+        }
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.shutdown.is_cancelled() {
+            return Poll::Ready(Err(self.abort_error()));
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.shutdown.is_cancelled() {
+            return Poll::Ready(Err(self.abort_error()));
+        }
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl Drop for ResetOnDropStream {
+    fn drop(&mut self) {
+        if self.shutdown.is_cancelled() {
+            self.enable_reset_on_close();
+        }
+    }
+}
+
+pub(crate) struct ResetOnShutdownListener {
+    inner: TcpListener,
+    shutdown: CancelToken,
+}
+
+impl ResetOnShutdownListener {
+    pub(crate) fn new(inner: TcpListener, shutdown: CancelToken) -> Self {
+        Self { inner, shutdown }
+    }
+}
+
+impl axum::serve::Listener for ResetOnShutdownListener {
+    type Io = ResetOnDropStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    return (ResetOnDropStream::new(stream, self.shutdown.clone()), addr);
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
 
 #[derive(Clone)]
 pub struct ClashApiState {
@@ -40,6 +165,7 @@ pub struct ClashApiState {
     pub monitoring: Arc<MonitoringHub>,
     pub log_factory: Arc<ObservableLogFactory>,
     pub cache_file: Option<Arc<CacheFile>>,
+    pub shutdown: CancelToken,
 }
 
 pub struct ClashApiServer {
@@ -75,6 +201,7 @@ impl ClashApiServer {
             monitoring,
             log_factory,
             cache_file,
+            shutdown: CancelToken::new(),
         };
         Some(Arc::new(Self {
             listen_addr: opts.external_controller.clone(),
@@ -90,15 +217,41 @@ impl ClashApiServer {
     }
 
     pub async fn start(&self) -> io::Result<()> {
-        let listener = TcpListener::bind(&self.listen_addr).await?;
+        let mut listener = None;
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match TcpListener::bind(&self.listen_addr).await {
+                Ok(l) => {
+                    listener = Some(l);
+                    break;
+                }
+                Err(e) => {
+                    let retry_android = cfg!(target_os = "android")
+                        && e.kind() == io::ErrorKind::AddrInUse
+                        && attempt < 2;
+                    last_err = Some(e);
+                    if retry_android {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        let listener = match listener {
+            Some(l) => l,
+            None => return Err(last_err.unwrap()),
+        };
         *self.bound_addr.lock() = listener.local_addr().ok();
         let tok = CancelToken::new();
         *self.cancel.lock() = tok.clone();
 
-        let state = self.state.clone();
+        let mut state = self.state.clone();
+        state.shutdown = tok.clone();
         let app = build_clash_router(state);
+        let wrapped = ResetOnShutdownListener::new(listener, tok.clone());
         let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
+            let _ = axum::serve(wrapped, app)
                 .with_graceful_shutdown(async move {
                     tok.cancelled().await;
                 })
@@ -111,9 +264,16 @@ impl ClashApiServer {
     pub async fn close(&self) {
         self.cancel.lock().cancel();
         let task = self.serve_task.lock().take();
-        if let Some(h) = task {
-            let _ = h.await;
+        if let Some(mut h) = task {
+            if tokio::time::timeout(Duration::from_millis(500), &mut h)
+                .await
+                .is_err()
+            {
+                h.abort();
+                let _ = h.await;
+            }
         }
+        *self.bound_addr.lock() = None;
     }
 }
 
@@ -355,7 +515,10 @@ fn build_connections_payload(conn_mgr: &ConnectionManager) -> Value {
 async fn stream_connections_ws(mut socket: WebSocket, state: ClashApiState) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
-        tick.tick().await;
+        tokio::select! {
+            _ = state.shutdown.cancelled() => break,
+            _ = tick.tick() => {}
+        }
         let payload = build_connections_payload(&state.conn_mgr).to_string();
         if socket.send(Message::Text(payload.into())).await.is_err() {
             break;
@@ -396,7 +559,10 @@ async fn stream_traffic_ws(mut socket: WebSocket, state: ClashApiState) {
     let mut prev_down = state.conn_mgr.total_download();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
-        tick.tick().await;
+        tokio::select! {
+            _ = state.shutdown.cancelled() => break,
+            _ = tick.tick() => {}
+        }
         let cur_up = state.conn_mgr.total_upload();
         let cur_down = state.conn_mgr.total_download();
         let delta_up = cur_up.saturating_sub(prev_up);
@@ -442,7 +608,14 @@ async fn get_logs(
 
 async fn stream_logs_ws(mut socket: WebSocket, state: ClashApiState, min_level: LogLevel) {
     let mut rx = state.log_factory.subscribe();
-    while let Ok(entry) = rx.recv().await {
+    loop {
+        let entry = tokio::select! {
+            _ = state.shutdown.cancelled() => break,
+            res = rx.recv() => match res {
+                Ok(entry) => entry,
+                Err(_) => break,
+            }
+        };
         if entry.level < min_level {
             continue;
         }
@@ -466,7 +639,10 @@ async fn get_memory(
         return ws_up.on_upgrade(move |mut socket| async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    _ = state.shutdown.cancelled() => break,
+                    _ = tick.tick() => {}
+                }
                 let mem = (state.conn_mgr.active_count() as u64) * 32768 + (8 * 1024 * 1024);
                 let msg = json!({ "inuse": mem, "oslimit": 0 }).to_string();
                 if socket.send(Message::Text(msg.into())).await.is_err() {
