@@ -209,6 +209,7 @@ pub fn check_hot_reload(old_options: &Options, new_options: &Options) -> Result<
         r.rules.clear();
         r.rule_set.clear();
         r.final_outbound.clear();
+        r.blocklist = None;
     }
     for k in changed_keys(&old_route, &new_route)? {
         changed.push(format!("route.{k}"));
@@ -581,7 +582,8 @@ pub fn plan_hot_reload(old_options: &Options, new_options: &Options) -> Result<H
     let new_route = new_options.route.as_ref().unwrap_or(&default_route);
     let rulesets_changed = content_changed(&old_route.rule_set, &new_route.rule_set)?;
     let rules_changed = content_changed(&old_route.rules, &new_route.rules)?;
-    result.route_rules = rulesets_changed || rules_changed;
+    let blocklist_changed = content_changed(&old_route.blocklist, &new_route.blocklist)?;
+    result.route_rules = rulesets_changed || rules_changed || blocklist_changed;
     result.route_final = old_route.final_outbound != new_route.final_outbound;
 
     let default_dns = DNSOptions::default();

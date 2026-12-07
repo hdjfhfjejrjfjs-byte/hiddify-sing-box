@@ -1674,4 +1674,69 @@ mod tests {
         drop(keepalive);
         b2.close().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn test_h_clash_api_blocklist_live_update_and_blocked_events() {
+        let clash_port = free_port().await;
+        let cfg = serde_json::json!({
+            "log": { "level": "warn" },
+            "outbounds": [{ "type": "direct", "tag": "direct" }],
+            "route": { "final": "direct" },
+            "experimental": {
+                "clash_api": {
+                    "external_controller": format!("127.0.0.1:{clash_port}")
+                }
+            }
+        });
+        let opts = Options::from_jsonc_str(&cfg.to_string()).unwrap();
+        let instance = Box::new(opts).unwrap();
+        instance.start().await.unwrap();
+        let clash_addr = instance.clash_api().unwrap().bound_addr().unwrap();
+
+        let (code, initial) = http_json_request(clash_addr, "GET", "/blocklist", None).await;
+        assert_eq!(code, 200);
+        assert_eq!(initial["rejectMode"], "default");
+        assert_eq!(initial["entries"].as_array().unwrap().len(), 0);
+
+        let body = serde_json::json!({
+            "reject_mode": "drop",
+            "entries": [
+                { "id": "e1", "kind": "ip", "value": "203.0.113.5", "enabled": true, "note": "test" }
+            ]
+        })
+        .to_string();
+        let (put_code, updated) =
+            http_json_request(clash_addr, "PUT", "/blocklist", Some(&body)).await;
+        assert_eq!(put_code, 200);
+        assert_eq!(updated["rejectMode"], "drop");
+        assert_eq!(updated["entries"].as_array().unwrap().len(), 1);
+
+        // Trigger a blocked attempt via router pre_match and verify `/connections` reports it
+        let pm = instance.router().pre_match(
+            &sing_box_common::adapter::InboundContext {
+                network: "tcp".into(),
+                destination: sing::Socksaddr::parse("203.0.113.5:443"),
+                ..Default::default()
+            },
+            &[],
+        );
+        assert_eq!(pm.action, sing_box_common::adapter::PreMatchAction::Drop);
+
+        let (conn_code, conn_json) =
+            http_json_request(clash_addr, "GET", "/connections", None).await;
+        assert_eq!(conn_code, 200);
+        assert_eq!(conn_json["blockedTotal"], 1);
+        let blocked = conn_json["blockedConnections"].as_array().unwrap();
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0]["rule"], "blocklist");
+        assert_eq!(blocked[0]["rulePayload"], "203.0.113.5/32");
+
+        let (del_code, _) =
+            http_json_request(clash_addr, "DELETE", "/blocklist/events", None).await;
+        assert_eq!(del_code, 204);
+        let (_, conn_after) = http_json_request(clash_addr, "GET", "/connections", None).await;
+        assert_eq!(conn_after["blockedConnections"].as_array().unwrap().len(), 0);
+
+        instance.close().await.unwrap();
+    }
 }

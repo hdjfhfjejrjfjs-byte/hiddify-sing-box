@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -49,6 +49,21 @@ pub struct ConnectionSnapshot {
     pub rule_payload: String,
 }
 
+const MAX_BLOCKED_EVENTS: usize = 200;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BlockedAttemptSnapshot {
+    pub id: String,
+    #[serde(rename = "timestampMs")]
+    pub timestamp_ms: u64,
+    pub metadata: ConnectionMetadataView,
+    pub rule: String,
+    #[serde(rename = "rulePayload")]
+    pub rule_payload: String,
+    #[serde(rename = "rejectMode")]
+    pub reject_mode: String,
+}
+
 struct ActiveConnection {
     id: String,
     metadata: ConnectionMetadataView,
@@ -80,6 +95,8 @@ pub struct ConnectionManager {
 #[derive(Default)]
 struct ConnectionManagerCore {
     active: RwLock<HashMap<String, Arc<ActiveConnection>>>,
+    blocked_ring: RwLock<VecDeque<BlockedAttemptSnapshot>>,
+    total_blocked: AtomicU64,
     total_upload: AtomicU64,
     total_download: AtomicU64,
     inbound_stats: RwLock<HashMap<String, Arc<CounterPair>>>,
@@ -170,6 +187,83 @@ impl ConnectionManager {
             }
         }
         closed
+    }
+
+    /// Records a rejected/dropped connection attempt into a bounded ring buffer for live observability.
+    pub fn record_blocked(
+        &self,
+        ctx: &InboundContext,
+        rule: &str,
+        rule_payload: &str,
+        drop: bool,
+    ) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let inbound_label = if ctx.inbound.is_empty() {
+            ctx.inbound_type.clone()
+        } else {
+            format!("{}/{}", ctx.inbound_type, ctx.inbound)
+        };
+        let metadata = ConnectionMetadataView {
+            network: ctx.network.clone(),
+            inbound_type: inbound_label,
+            source_ip: ctx
+                .source
+                .socket_addr()
+                .map(|s| s.ip().to_string())
+                .unwrap_or_default(),
+            destination_ip: ctx
+                .destination
+                .socket_addr()
+                .map(|s| s.ip().to_string())
+                .or_else(|| ctx.destination_addresses.first().map(ToString::to_string))
+                .unwrap_or_default(),
+            source_port: ctx.source.port.to_string(),
+            destination_port: ctx.destination.port.to_string(),
+            host: ctx.effective_domain().to_string(),
+            dns_mode: if ctx.fake_ip {
+                "fake-ip".into()
+            } else {
+                "normal".into()
+            },
+            process_path: ctx
+                .process_info
+                .as_ref()
+                .map(|p| p.process_path.clone())
+                .unwrap_or_default(),
+        };
+        let event = BlockedAttemptSnapshot {
+            id: format!("blk-{}", Uuid::new_v4()),
+            timestamp_ms: now_ms,
+            metadata,
+            rule: rule.to_string(),
+            rule_payload: rule_payload.to_string(),
+            reject_mode: if drop {
+                "drop".to_string()
+            } else {
+                "default".to_string()
+            },
+        };
+        self.core.total_blocked.fetch_add(1, Ordering::Relaxed);
+        let mut ring = self.core.blocked_ring.write();
+        if ring.len() >= MAX_BLOCKED_EVENTS {
+            ring.pop_front();
+        }
+        ring.push_back(event);
+    }
+
+    pub fn blocked_snapshots(&self) -> Vec<BlockedAttemptSnapshot> {
+        self.core.blocked_ring.read().iter().rev().cloned().collect()
+    }
+
+    pub fn total_blocked(&self) -> u64 {
+        self.core.total_blocked.load(Ordering::Relaxed)
+    }
+
+    pub fn clear_blocked(&self) {
+        self.core.blocked_ring.write().clear();
     }
 
     /// Exports V2Ray `StatsService` formatted counters (`inbound>>>tag>>>traffic>>>uplink`, etc.).

@@ -26,6 +26,7 @@ use sing_box_common::adapter::OutboundManager;
 use sing_box_common::log::{LogLevel, ObservableLogFactory};
 use sing_box_common::monitoring::MonitoringHub;
 use sing_box_option::ClashAPIOptions;
+use sing_box_option::route::BlocklistOptions;
 use sing_box_route::{BoxRouter, ConnectionManager};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -294,6 +295,8 @@ pub fn build_clash_router(state: ClashApiState) -> AxumRouter {
         .route("/memory", get(get_memory))
         .route("/configs", get(get_configs).patch(patch_configs))
         .route("/rules", get(get_rules))
+        .route("/blocklist", get(get_blocklist).put(put_blocklist))
+        .route("/blocklist/events", delete(delete_blocklist_events))
         .route("/ui/{*path}", get(serve_static_ui))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state)
@@ -509,6 +512,8 @@ fn build_connections_payload(conn_mgr: &ConnectionManager) -> Value {
         "downloadTotal": conn_mgr.total_download(),
         "uploadTotal": conn_mgr.total_upload(),
         "connections": conn_mgr.snapshots(),
+        "blockedTotal": conn_mgr.total_blocked(),
+        "blockedConnections": conn_mgr.blocked_snapshots(),
     })
 }
 
@@ -691,6 +696,34 @@ async fn patch_configs(
 
 async fn get_rules() -> Json<Value> {
     Json(json!({ "rules": [] }))
+}
+
+fn build_blocklist_payload(state: &ClashApiState) -> Value {
+    let snap = state.router.blocklist().snapshot();
+    json!({
+        "rejectMode": snap.reject_mode,
+        "totalHits": snap.total_hits,
+        "entries": snap.entries,
+        "blockedTotal": state.conn_mgr.total_blocked(),
+        "recentBlocked": state.conn_mgr.blocked_snapshots(),
+    })
+}
+
+async fn get_blocklist(State(state): State<ClashApiState>) -> Json<Value> {
+    Json(build_blocklist_payload(&state))
+}
+
+async fn put_blocklist(
+    State(state): State<ClashApiState>,
+    Json(body): Json<BlocklistOptions>,
+) -> Json<Value> {
+    let _ = state.router.update_blocklist(&body);
+    Json(build_blocklist_payload(&state))
+}
+
+async fn delete_blocklist_events(State(state): State<ClashApiState>) -> StatusCode {
+    state.conn_mgr.clear_blocked();
+    StatusCode::NO_CONTENT
 }
 
 async fn serve_static_ui(

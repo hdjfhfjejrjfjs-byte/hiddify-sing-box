@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod blocklist;
 pub mod ruleset;
 pub mod sniffer;
 pub mod tracker;
@@ -32,11 +33,14 @@ use sing_box_option::constant::{
 };
 use sing_box_option::protocol::DialerOptions;
 use sing_box_option::route::{
-    RawDefaultRule, RawRouteOptionsActionOptions, RouteOptions, Rule, RuleAction,
+    BlocklistOptions, RawDefaultRule, RawRouteOptionsActionOptions, RouteOptions, Rule, RuleAction,
 };
 use sing_box_option::tls::TLSFragmentOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+pub use blocklist::{
+    BlocklistEntrySnapshot, BlocklistMatch, BlocklistSnapshot, DynamicBlocklist,
+};
 pub use ruleset::{
     CompiledRuleSetBundle, ManagedRuleSet, compile_headless_rules, compile_plain_ruleset_to_srs,
     decompile_srs_to_plain_ruleset, load_ruleset_bytes, parse_port_range, prefixes_to_ip_range_set,
@@ -44,7 +48,9 @@ pub use ruleset::{
 pub use sniffer::{
     PeekedStream, apply_sniff_outcome, sniff_packet_bytes, sniff_stream, sniff_stream_bytes,
 };
-pub use tracker::{ConnectionManager, ConnectionMetadataView, ConnectionSnapshot};
+pub use tracker::{
+    BlockedAttemptSnapshot, ConnectionManager, ConnectionMetadataView, ConnectionSnapshot,
+};
 
 enum CompiledRouteRule {
     Default {
@@ -54,6 +60,7 @@ enum CompiledRouteRule {
         package_name_regexes: Vec<Regex>,
         src_port_ranges: Vec<(u16, u16)>,
         dst_port_ranges: Vec<(u16, u16)>,
+        dst_ip_set: Option<hiddify_srs::ruleset_eval::IpRangeSet>,
         action: Box<RuleAction>,
     },
     Logical {
@@ -99,6 +106,12 @@ impl CompiledRouteRule {
                 for pr in raw.port_range.iter() {
                     dst_port_ranges.push(parse_port_range(pr)?);
                 }
+                let dst_ip_set = if raw.ip_cidr.is_empty() {
+                    None
+                } else {
+                    let nets: Vec<ipnet::IpNet> = raw.ip_cidr.iter().map(|p| p.0).collect();
+                    Some(prefixes_to_ip_range_set(&nets))
+                };
                 Ok(Self::Default {
                     raw: raw.clone(),
                     domain_regexes,
@@ -106,6 +119,7 @@ impl CompiledRouteRule {
                     package_name_regexes,
                     src_port_ranges,
                     dst_port_ranges,
+                    dst_ip_set,
                     action: action.clone(),
                 })
             }
@@ -158,6 +172,7 @@ impl CompiledRouteRule {
                 package_name_regexes,
                 src_port_ranges,
                 dst_port_ranges,
+                dst_ip_set,
                 ..
             } => {
                 let m = match_default_route_rule(
@@ -168,6 +183,7 @@ impl CompiledRouteRule {
                     package_name_regexes,
                     src_port_ranges,
                     dst_port_ranges,
+                    dst_ip_set.as_ref(),
                     ctx,
                     clash_mode,
                 );
@@ -203,6 +219,7 @@ fn match_default_route_rule(
     package_name_regexes: &[Regex],
     src_port_ranges: &[(u16, u16)],
     dst_port_ranges: &[(u16, u16)],
+    dst_ip_set: Option<&hiddify_srs::ruleset_eval::IpRangeSet>,
     ctx: &InboundContext,
     clash_mode: &str,
 ) -> bool {
@@ -313,13 +330,27 @@ fn match_default_route_rule(
     }
 
     let dst_ips = collect_dest_ips(ctx);
-    if !raw.ip_cidr.is_empty()
-        && (dst_ips.is_empty()
-            || !dst_ips
+    if !raw.ip_cidr.is_empty() {
+        let matched = if let Some(ip_set) = dst_ip_set {
+            let set_has = |addr: IpAddr| match addr {
+                IpAddr::V4(v4) => ip_set.contains_v4(u32::from(v4)),
+                IpAddr::V6(v6) => ip_set.contains_v6(&v6.octets()),
+            };
+            dst_ips.iter().any(|&ip| {
+                let norm = match ip {
+                    IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+                    v4 => v4,
+                };
+                set_has(norm) || set_has(ip)
+            })
+        } else {
+            dst_ips
                 .iter()
-                .any(|ip| raw.ip_cidr.iter().any(|p| p.0.contains(ip))))
-    {
-        return false;
+                .any(|ip| raw.ip_cidr.iter().any(|p| p.0.contains(ip)))
+        };
+        if !matched {
+            return false;
+        }
     }
     if raw.ip_is_private && (dst_ips.is_empty() || !dst_ips.iter().copied().any(is_private_ip)) {
         return false;
@@ -481,9 +512,21 @@ fn is_private_ip(ip: IpAddr) -> bool {
     }
 }
 
+struct ActiveRuleSet {
+    key: String,
+    set: Arc<ManagedRuleSet>,
+    cancel: CancelToken,
+}
+
+struct CompiledRouterState {
+    state: RouterState,
+    newly_added: Vec<(Arc<ManagedRuleSet>, CancelToken)>,
+    stale_cancels: Vec<CancelToken>,
+}
+
 struct RouterState {
     rules: Vec<CompiledRouteRule>,
-    rule_sets: HashMap<String, Arc<ManagedRuleSet>>,
+    rule_sets: HashMap<String, ActiveRuleSet>,
     final_outbound: String,
     ipv6_fallback: bool,
     find_process: bool,
@@ -498,7 +541,8 @@ enum RouteDecision {
 }
 
 /// Pure-Rust `BoxRouter` (`route.Router`) implementing rule matching, sniffing, FakeIP unmapping,
-/// DNS hijacking, Hiddify `ipv6_unavailable_via`, Hiddify `route.ipv6_fallback`, and connection tracking.
+/// DNS hijacking, Hiddify `ipv6_unavailable_via`, Hiddify `route.ipv6_fallback`, dynamic global
+/// blocklist enforcement, and connection tracking.
 pub struct BoxRouter {
     state: RwLock<RouterState>,
     outbound_manager: Arc<dyn OutboundManager>,
@@ -506,6 +550,7 @@ pub struct BoxRouter {
     dns_router: Arc<DnsRouter>,
     monitoring: Option<Arc<MonitoringHub>>,
     connection_manager: Arc<ConnectionManager>,
+    blocklist: Arc<DynamicBlocklist>,
     trackers: RwLock<Vec<Arc<dyn ConnectionTracker>>>,
     clash_mode: RwLock<String>,
     bg_cancel: CancelToken,
@@ -521,8 +566,17 @@ impl BoxRouter {
         monitoring: Option<Arc<MonitoringHub>>,
         logger: ContextLogger,
     ) -> Result<Arc<Self>, String> {
-        let state = Self::compile_state(options, Some(Arc::clone(&outbound_manager)), logger.clone())?;
+        let bg_cancel = CancelToken::new();
+        let compiled = Self::compile_state(
+            options,
+            None,
+            &bg_cancel,
+            Some(Arc::clone(&outbound_manager)),
+            logger.clone(),
+        )?;
+        let state = compiled.state;
         let connection_manager = ConnectionManager::new();
+        let blocklist = DynamicBlocklist::from_options(options.blocklist.as_ref());
         let trackers: Vec<Arc<dyn ConnectionTracker>> =
             vec![Arc::clone(&connection_manager) as Arc<dyn ConnectionTracker>];
 
@@ -532,10 +586,11 @@ impl BoxRouter {
             endpoint_manager,
             dns_router: Arc::clone(&dns_router),
             monitoring,
-            connection_manager,
+            connection_manager: Arc::clone(&connection_manager),
+            blocklist: Arc::clone(&blocklist),
             trackers: RwLock::new(trackers),
             clash_mode: RwLock::new(String::new()),
-            bg_cancel: CancelToken::new(),
+            bg_cancel,
             logger,
         });
 
@@ -545,56 +600,147 @@ impl BoxRouter {
             weak_router.upgrade().and_then(|r| r.rule_set(tag))
         }));
 
+        // Wire highest-priority DNS domain blocklist enforcement + blocked-event recording
+        let bl_for_dns = Arc::clone(&blocklist);
+        let cm_for_dns = Arc::clone(&connection_manager);
+        dns_router.set_domain_block_checker(Arc::new(move |ctx, domain| {
+            let m = bl_for_dns.match_dns_domain(domain)?;
+            cm_for_dns.record_blocked(ctx, "blocklist-dns", &m.matched_value, m.drop);
+            Some(m.drop)
+        }));
+
         Ok(router)
     }
 
     fn compile_state(
         options: &RouteOptions,
+        prev_rule_sets: Option<&HashMap<String, ActiveRuleSet>>,
+        bg_cancel: &CancelToken,
         outbound_manager: Option<Arc<dyn OutboundManager>>,
         logger: ContextLogger,
-    ) -> Result<RouterState, String> {
+    ) -> Result<CompiledRouterState, String> {
         let mut rule_sets = HashMap::new();
+        let mut newly_added = Vec::new();
         for rs_opt in &options.rule_set {
-            for managed in ManagedRuleSet::expand_from_options(
+            let opt_key = serde_json::to_string(rs_opt).unwrap_or_default();
+            let expanded = ManagedRuleSet::expand_from_options(
                 rs_opt,
                 outbound_manager.clone(),
                 logger.clone(),
-            )? {
-                rule_sets.insert(managed.name().to_string(), managed);
+            )?;
+            for managed in expanded {
+                let tag = managed.name().to_string();
+                let entry_key = format!("{tag}:{opt_key}");
+                if let Some(prev) = prev_rule_sets.and_then(|m| m.get(&tag)) {
+                    if prev.key == entry_key {
+                        rule_sets.insert(
+                            tag,
+                            ActiveRuleSet {
+                                key: prev.key.clone(),
+                                set: Arc::clone(&prev.set),
+                                cancel: prev.cancel.clone(),
+                            },
+                        );
+                        continue;
+                    }
+                }
+                let cancel = bg_cancel.child();
+                newly_added.push((Arc::clone(&managed), cancel.clone()));
+                rule_sets.insert(
+                    tag,
+                    ActiveRuleSet {
+                        key: entry_key,
+                        set: managed,
+                        cancel,
+                    },
+                );
+            }
+        }
+        let mut stale_cancels = Vec::new();
+        if let Some(prev_map) = prev_rule_sets {
+            for (tag, prev) in prev_map {
+                let kept = rule_sets
+                    .get(tag)
+                    .is_some_and(|cur| cur.key == prev.key);
+                if !kept {
+                    stale_cancels.push(prev.cancel.clone());
+                }
             }
         }
         let mut rules = Vec::with_capacity(options.rules.len());
         for r in &options.rules {
             rules.push(CompiledRouteRule::compile(r)?);
         }
-        Ok(RouterState {
-            rules,
-            rule_sets,
-            final_outbound: options.final_outbound.clone(),
-            ipv6_fallback: options.ipv6_fallback,
-            find_process: options.find_process,
+        Ok(CompiledRouterState {
+            state: RouterState {
+                rules,
+                rule_sets,
+                final_outbound: options.final_outbound.clone(),
+                ipv6_fallback: options.ipv6_fallback,
+                find_process: options.find_process,
+            },
+            newly_added,
+            stale_cancels,
         })
     }
 
     pub fn hot_reload(&self, options: &RouteOptions) -> Result<(), String> {
-        let new_state = Self::compile_state(
-            options,
-            Some(Arc::clone(&self.outbound_manager)),
-            self.logger.clone(),
-        )?;
-        for rs in new_state.rule_sets.values() {
-            rs.spawn_background_updater(self.bg_cancel.child());
+        let compiled = {
+            let guard = self.state.read();
+            Self::compile_state(
+                options,
+                Some(&guard.rule_sets),
+                &self.bg_cancel,
+                Some(Arc::clone(&self.outbound_manager)),
+                self.logger.clone(),
+            )?
+        };
+        for (rs, cancel) in compiled.newly_added {
+            rs.spawn_background_updater(cancel);
         }
-        *self.state.write() = new_state;
+        *self.state.write() = compiled.state;
+        for cancel in compiled.stale_cancels {
+            cancel.cancel();
+        }
+        let bl_opts = options.blocklist.clone().unwrap_or_default();
+        if self.blocklist.update(&bl_opts) {
+            self.dns_router.clear_cache();
+        }
         Ok(())
     }
 
-    /// Re-evaluates every active connection against the current routing rules and closes only those
-    /// whose outbound was removed/replaced or whose routing decision changed (e.g. newly blocked).
+    /// Returns the shared dynamic global blocklist engine.
+    pub fn blocklist(&self) -> &Arc<DynamicBlocklist> {
+        &self.blocklist
+    }
+
+    /// Atomically updates the global blocklist in-place without rebuilding routing rules or
+    /// tearing down rule-sets, clears DNS cache if domain entries changed, and immediately
+    /// closes active connections matching newly blocked targets.
+    pub fn update_blocklist(&self, opts: &BlocklistOptions) -> BlocklistSnapshot {
+        let domains_changed = self.blocklist.update(opts);
+        if domains_changed {
+            self.dns_router.clear_cache();
+        }
+        let closed = self.close_connections_affected_by_reload(&[]);
+        if closed > 0 {
+            self.logger.info(format!(
+                "global blocklist updated; closed {closed} newly blocked active connection(s)"
+            ));
+        }
+        self.blocklist.snapshot()
+    }
+
+    /// Re-evaluates every active connection against the current routing rules and global blocklist,
+    /// closing only those whose outbound was removed/replaced or whose routing decision changed
+    /// (e.g. newly blocked).
     pub fn close_connections_affected_by_reload(&self, invalid_outbounds: &[String]) -> usize {
         self.connection_manager
             .close_matching_connections(|ctx, current_outbound| {
                 if invalid_outbounds.iter().any(|t| t == current_outbound) {
+                    return true;
+                }
+                if self.blocklist.is_context_blocked(ctx) {
                     return true;
                 }
                 match self.select_sync(ctx) {
@@ -660,26 +806,45 @@ impl BoxRouter {
     fn select_sync(&self, ctx: &InboundContext) -> RouteDecision {
         let clash_mode = self.clash_mode.read().clone();
         let st = self.state.read();
+        let mut blocklist_checked = false;
         for rule in &st.rules {
             if !rule.matches(self, ctx, &clash_mode) {
                 continue;
             }
-            match rule.action().effective_action() {
+            let act = rule.action().effective_action();
+            match act {
                 RULE_ACTION_ROUTE_OPTIONS | RULE_ACTION_SNIFF | RULE_ACTION_RESOLVE => continue,
-                RULE_ACTION_BYPASS => return RouteDecision::Bypass,
                 RULE_ACTION_HIJACK_DNS => return RouteDecision::HijackDns,
-                RULE_ACTION_REJECT => {
-                    return RouteDecision::Reject {
-                        drop: rule.action().reject.effective_method() == REJECT_METHOD_DROP,
-                    };
-                }
-                RULE_ACTION_ROUTE => {
-                    if let Some(ob) = self.lookup_outbound(&rule.action().route.outbound) {
-                        return RouteDecision::Outbound(ob);
+                _ => {
+                    if !blocklist_checked {
+                        blocklist_checked = true;
+                        if self.blocklist.is_context_blocked(ctx) {
+                            return RouteDecision::Reject {
+                                drop: self.blocklist.is_drop_mode(),
+                            };
+                        }
+                    }
+                    match act {
+                        RULE_ACTION_BYPASS => return RouteDecision::Bypass,
+                        RULE_ACTION_REJECT => {
+                            return RouteDecision::Reject {
+                                drop: rule.action().reject.effective_method() == REJECT_METHOD_DROP,
+                            };
+                        }
+                        RULE_ACTION_ROUTE => {
+                            if let Some(ob) = self.lookup_outbound(&rule.action().route.outbound) {
+                                return RouteDecision::Outbound(ob);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
             }
+        }
+        if !blocklist_checked && self.blocklist.is_context_blocked(ctx) {
+            return RouteDecision::Reject {
+                drop: self.blocklist.is_drop_mode(),
+            };
         }
         if let Some(ob) = self.lookup_final_outbound(&st.final_outbound) {
             RouteDecision::Outbound(ob)
@@ -836,6 +1001,36 @@ impl BoxRouter {
         }
     }
 
+    async fn check_global_blocklist_async(
+        &self,
+        cancel: &CancelToken,
+        ctx: &mut InboundContext,
+    ) -> Option<RouteDecision> {
+        if self.blocklist.has_ip_rules()
+            && !ctx.fake_ip
+            && ctx.destination.is_domain()
+            && ctx.destination_addresses.is_empty()
+        {
+            let dom = ctx.effective_domain().to_string();
+            if !dom.is_empty() {
+                if let Ok(ips) = self
+                    .dns_router
+                    .lookup(cancel, &dom, ctx.clone(), None)
+                    .await
+                {
+                    ctx.destination_addresses = ips;
+                }
+            }
+        }
+        if let Some(m) = self.blocklist.match_context(ctx) {
+            ctx.route_rule = format!("blocklist:{}", m.matched_value);
+            self.connection_manager
+                .record_blocked(ctx, "blocklist", &m.matched_value, m.drop);
+            return Some(RouteDecision::Reject { drop: m.drop });
+        }
+        None
+    }
+
     async fn evaluate_rules_for_stream(
         &self,
         cancel: &CancelToken,
@@ -846,6 +1041,7 @@ impl BoxRouter {
         self.populate_process_info(ctx);
         let clash_mode = self.clash_mode.read().clone();
         let rule_count = self.state.read().rules.len();
+        let mut blocklist_checked = false;
 
         for idx in 0..rule_count {
             let matched_action = {
@@ -905,35 +1101,50 @@ impl BoxRouter {
                 RULE_ACTION_ROUTE_OPTIONS => {
                     Self::apply_route_options(ctx, &action.route.options);
                 }
-                RULE_ACTION_BYPASS => {
-                    ctx.route_rule = summary;
-                    return Ok((stream, RouteDecision::Bypass));
-                }
                 RULE_ACTION_HIJACK_DNS => {
                     ctx.route_rule = summary;
                     return Ok((stream, RouteDecision::HijackDns));
                 }
-                RULE_ACTION_REJECT => {
-                    ctx.route_rule = summary;
-                    return Ok((
-                        stream,
-                        RouteDecision::Reject {
-                            drop: action.reject.effective_method() == REJECT_METHOD_DROP,
-                        },
-                    ));
-                }
-                RULE_ACTION_ROUTE => {
-                    Self::apply_route_options(ctx, &action.route.options);
-                    ctx.route_rule = summary;
-                    let ob = self.lookup_outbound(&action.route.outbound).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("outbound not found: {}", action.route.outbound),
-                        )
-                    })?;
-                    return Ok((stream, RouteDecision::Outbound(ob)));
+                RULE_ACTION_BYPASS | RULE_ACTION_REJECT | RULE_ACTION_ROUTE => {
+                    if !blocklist_checked {
+                        blocklist_checked = true;
+                        if let Some(dec) = self.check_global_blocklist_async(cancel, ctx).await {
+                            return Ok((stream, dec));
+                        }
+                    }
+                    match action.effective_action() {
+                        RULE_ACTION_BYPASS => {
+                            ctx.route_rule = summary;
+                            return Ok((stream, RouteDecision::Bypass));
+                        }
+                        RULE_ACTION_REJECT => {
+                            let drop = action.reject.effective_method() == REJECT_METHOD_DROP;
+                            ctx.route_rule = summary.clone();
+                            self.connection_manager
+                                .record_blocked(ctx, &summary, "", drop);
+                            return Ok((stream, RouteDecision::Reject { drop }));
+                        }
+                        RULE_ACTION_ROUTE => {
+                            Self::apply_route_options(ctx, &action.route.options);
+                            ctx.route_rule = summary;
+                            let ob = self.lookup_outbound(&action.route.outbound).ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    format!("outbound not found: {}", action.route.outbound),
+                                )
+                            })?;
+                            return Ok((stream, RouteDecision::Outbound(ob)));
+                        }
+                        _ => {}
+                    }
                 }
                 _ => {}
+            }
+        }
+
+        if !blocklist_checked {
+            if let Some(dec) = self.check_global_blocklist_async(cancel, ctx).await {
+                return Ok((stream, dec));
             }
         }
 
@@ -1097,10 +1308,15 @@ impl BoxRouter {
 impl Lifecycle for BoxRouter {
     async fn start_stage(&self, stage: StartStage, cancel: &CancelToken) -> io::Result<()> {
         if stage == StartStage::PostStart {
-            let sets: Vec<Arc<ManagedRuleSet>> =
-                self.state.read().rule_sets.values().cloned().collect();
-            for rs in sets {
-                rs.spawn_background_updater(self.bg_cancel.child());
+            let sets: Vec<(Arc<ManagedRuleSet>, CancelToken)> = self
+                .state
+                .read()
+                .rule_sets
+                .values()
+                .map(|rs| (Arc::clone(&rs.set), rs.cancel.clone()))
+                .collect();
+            for (rs, tok) in sets {
+                rs.spawn_background_updater(tok);
             }
         }
         let _ = cancel;
@@ -1195,6 +1411,7 @@ impl Router for BoxRouter {
 
         let clash_mode = self.clash_mode.read().clone();
         let mut decision: Option<RouteDecision> = None;
+        let mut blocklist_checked = false;
         let rule_count = self.state.read().rules.len();
         for idx in 0..rule_count {
             let matched = {
@@ -1238,36 +1455,55 @@ impl Router for BoxRouter {
                 RULE_ACTION_ROUTE_OPTIONS => {
                     Self::apply_route_options(&mut ctx, &action.route.options);
                 }
-                RULE_ACTION_BYPASS => {
-                    ctx.route_rule = summary;
-                    decision = Some(RouteDecision::Bypass);
-                    break;
-                }
                 RULE_ACTION_HIJACK_DNS => {
                     ctx.route_rule = summary;
                     decision = Some(RouteDecision::HijackDns);
                     break;
                 }
-                RULE_ACTION_REJECT => {
-                    ctx.route_rule = summary;
-                    decision = Some(RouteDecision::Reject {
-                        drop: action.reject.effective_method() == REJECT_METHOD_DROP,
-                    });
-                    break;
-                }
-                RULE_ACTION_ROUTE => {
-                    Self::apply_route_options(&mut ctx, &action.route.options);
-                    ctx.route_rule = summary;
-                    let ob = self.lookup_outbound(&action.route.outbound).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("outbound not found: {}", action.route.outbound),
-                        )
-                    })?;
-                    decision = Some(RouteDecision::Outbound(ob));
-                    break;
+                RULE_ACTION_BYPASS | RULE_ACTION_REJECT | RULE_ACTION_ROUTE => {
+                    if !blocklist_checked {
+                        blocklist_checked = true;
+                        if let Some(dec) = self.check_global_blocklist_async(&cancel, &mut ctx).await {
+                            decision = Some(dec);
+                            break;
+                        }
+                    }
+                    match action.effective_action() {
+                        RULE_ACTION_BYPASS => {
+                            ctx.route_rule = summary;
+                            decision = Some(RouteDecision::Bypass);
+                            break;
+                        }
+                        RULE_ACTION_REJECT => {
+                            let drop = action.reject.effective_method() == REJECT_METHOD_DROP;
+                            ctx.route_rule = summary.clone();
+                            self.connection_manager
+                                .record_blocked(&ctx, &summary, "", drop);
+                            decision = Some(RouteDecision::Reject { drop });
+                            break;
+                        }
+                        RULE_ACTION_ROUTE => {
+                            Self::apply_route_options(&mut ctx, &action.route.options);
+                            ctx.route_rule = summary;
+                            let ob = self.lookup_outbound(&action.route.outbound).ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    format!("outbound not found: {}", action.route.outbound),
+                                )
+                            })?;
+                            decision = Some(RouteDecision::Outbound(ob));
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
                 _ => {}
+            }
+        }
+
+        if decision.is_none() && !blocklist_checked {
+            if let Some(dec) = self.check_global_blocklist_async(&cancel, &mut ctx).await {
+                decision = Some(dec);
             }
         }
 
@@ -1356,7 +1592,30 @@ impl Router for BoxRouter {
             let out = sniff_packet_bytes(first_packet, &[], &[]);
             apply_sniff_outcome(&mut tmp_ctx, &out);
         }
-        match self.select_sync(&tmp_ctx) {
+        let sync_decision = self.select_sync(&tmp_ctx);
+        if matches!(sync_decision, RouteDecision::HijackDns) {
+            return PreMatchResult {
+                action: PreMatchAction::HijackDns,
+                outbound: None,
+                destination: None,
+                udp_timeout: None,
+            };
+        }
+        if let Some(m) = self.blocklist.match_context(&tmp_ctx) {
+            self.connection_manager
+                .record_blocked(&tmp_ctx, "blocklist", &m.matched_value, m.drop);
+            return PreMatchResult {
+                action: if m.drop {
+                    PreMatchAction::Drop
+                } else {
+                    PreMatchAction::Reject
+                },
+                outbound: None,
+                destination: None,
+                udp_timeout: None,
+            };
+        }
+        match sync_decision {
             RouteDecision::Bypass => PreMatchResult {
                 action: PreMatchAction::Bypass,
                 outbound: None,
@@ -1369,18 +1628,26 @@ impl Router for BoxRouter {
                 destination: None,
                 udp_timeout: None,
             },
-            RouteDecision::Reject { drop: true } => PreMatchResult {
-                action: PreMatchAction::Drop,
-                outbound: None,
-                destination: None,
-                udp_timeout: None,
-            },
-            RouteDecision::Reject { drop: false } => PreMatchResult {
-                action: PreMatchAction::Reject,
-                outbound: None,
-                destination: None,
-                udp_timeout: None,
-            },
+            RouteDecision::Reject { drop: true } => {
+                self.connection_manager
+                    .record_blocked(&tmp_ctx, "reject", "", true);
+                PreMatchResult {
+                    action: PreMatchAction::Drop,
+                    outbound: None,
+                    destination: None,
+                    udp_timeout: None,
+                }
+            }
+            RouteDecision::Reject { drop: false } => {
+                self.connection_manager
+                    .record_blocked(&tmp_ctx, "reject", "", false);
+                PreMatchResult {
+                    action: PreMatchAction::Reject,
+                    outbound: None,
+                    destination: None,
+                    udp_timeout: None,
+                }
+            }
             RouteDecision::Outbound(ob) => {
                 if !self.outbound_supports_network(&ob, &tmp_ctx.network) {
                     return PreMatchResult {
@@ -1416,8 +1683,7 @@ impl Router for BoxRouter {
             .read()
             .rule_sets
             .get(tag)
-            .cloned()
-            .map(|rs| rs as Arc<dyn RuleSet>)
+            .map(|rs| Arc::clone(&rs.set) as Arc<dyn RuleSet>)
     }
 
     fn append_tracker(&self, tracker: Arc<dyn ConnectionTracker>) {
@@ -2068,5 +2334,160 @@ mod tests {
         )
         .await;
         assert!(allowed_res.is_err(), "unrelated connection must stay open");
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_blocklist_priority_dns_live_update_and_ruleset_reuse() {
+        use sing_box_dns::{DnsMessage, QTYPE_A, RCODE_REFUSED};
+        use sing_box_option::route::{BlocklistEntryOptions, BlocklistOptions};
+
+        let log_fac = ObservableLogFactory::new_in_memory(LogLevel::Warn);
+        let dns_opts: DNSOptions =
+            serde_json::from_str(r#"{"servers":[{"type":"local","tag":"local"}]}"#).unwrap();
+        let dns_router =
+            DnsRouter::from_options(&dns_opts, None, None, log_fac.logger("dns")).unwrap();
+
+        let ob_reg = Arc::new(SimpleOutboundRegistry::new());
+        let direct: Arc<dyn Outbound> = MockOutbound::new("direct", false);
+        ob_reg.register(Arc::clone(&direct));
+
+        // Explicit route rule allowing 1.2.3.4/32 -> direct, PLUS an inline rule-set
+        let route_v1: RouteOptions = serde_json::from_str(
+            r#"{
+                "rule_set": [
+                    {
+                        "type": "inline",
+                        "tag": "inline-geo",
+                        "rules": [ { "domain_suffix": ["geo.example"] } ]
+                    }
+                ],
+                "rules": [
+                    { "ip_cidr": ["1.2.3.4/32"], "outbound": "direct" }
+                ],
+                "blocklist": {
+                    "reject_mode": "default",
+                    "entries": [
+                        { "id": "ip1", "kind": "ip", "value": "1.2.3.4", "enabled": true },
+                        { "id": "cidr1", "kind": "cidr", "value": "10.99.0.0/16", "enabled": true },
+                        { "id": "dom1", "kind": "domain", "value": "ads.example.com", "enabled": true },
+                        { "id": "suf1", "kind": "domain_suffix", "value": ".tracker.org", "enabled": true },
+                        { "id": "dis1", "kind": "ip", "value": "8.8.8.8", "enabled": false }
+                    ]
+                },
+                "final": "direct"
+            }"#,
+        )
+        .unwrap();
+
+        let router = BoxRouter::from_options(
+            &route_v1,
+            ob_reg,
+            None,
+            Arc::clone(&dns_router),
+            None,
+            log_fac.logger("route"),
+        )
+        .unwrap();
+
+        // 1. Global Blocklist beats explicit `outbound: direct` rule
+        let pm_blocked = router.pre_match(
+            &InboundContext {
+                network: "tcp".into(),
+                destination: Socksaddr::parse("1.2.3.4:443"),
+                ..Default::default()
+            },
+            &[],
+        );
+        assert_eq!(pm_blocked.action, PreMatchAction::Reject);
+
+        // 2. IPv4-mapped IPv6 matches IPv4 CIDR entry via O(log N) IpRangeSet
+        let pm_v4mapped = router.pre_match(
+            &InboundContext {
+                network: "tcp".into(),
+                destination: Socksaddr::parse("[::ffff:10.99.5.7]:443"),
+                ..Default::default()
+            },
+            &[],
+        );
+        assert_eq!(pm_v4mapped.action, PreMatchAction::Reject);
+
+        // 3. Disabled entry does NOT block
+        let pm_disabled = router.pre_match(
+            &InboundContext {
+                network: "tcp".into(),
+                destination: Socksaddr::parse("8.8.8.8:443"),
+                ..Default::default()
+            },
+            &[],
+        );
+        assert_eq!(pm_disabled.action, PreMatchAction::Flow);
+
+        // 4. DNS domain blocklist enforces exact & leading-dot suffix and records blocked event
+        let q = DnsMessage::new_query("sub.tracker.org", QTYPE_A);
+        let cancel = CancelToken::new();
+        let dns_resp = dns_router
+            .exchange(
+                &cancel,
+                &q,
+                InboundContext {
+                    network: "udp".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(dns_resp.rcode, RCODE_REFUSED);
+        assert!(router.connection_manager().total_blocked() >= 3);
+        let blocked_events = router.connection_manager().blocked_snapshots();
+        assert!(blocked_events.iter().any(|e| e.rule == "blocklist-dns"));
+
+        // 5. Live update via `update_blocklist` preserves existing hits, switches to `drop`, and closes matching active conn
+        let (s_active, _peer) = tokio::io::duplex(64);
+        let mut active_stream = router.connection_manager().routed_stream(
+            Box::new(s_active),
+            &InboundContext {
+                network: "tcp".into(),
+                destination: Socksaddr::parse("9.9.9.9:443"),
+                ..Default::default()
+            },
+            direct.as_ref(),
+        );
+        let snap_after = router.update_blocklist(&BlocklistOptions {
+            reject_mode: "drop".into(),
+            entries: vec![
+                BlocklistEntryOptions {
+                    id: "ip1".into(),
+                    kind: "ip".into(),
+                    value: "1.2.3.4".into(),
+                    enabled: true,
+                    note: String::new(),
+                },
+                BlocklistEntryOptions {
+                    id: "ip2".into(),
+                    kind: "ip".into(),
+                    value: "9.9.9.9".into(),
+                    enabled: true,
+                    note: "newly blocked".into(),
+                },
+            ],
+        });
+        assert_eq!(snap_after.reject_mode, "drop");
+        assert_eq!(
+            snap_after.entries.iter().find(|e| e.id == "ip1").unwrap().hits,
+            1,
+            "existing entry hit counter must survive live update"
+        );
+        let mut buf = [0u8; 8];
+        let err = active_stream.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+
+        // 6. Hot-reload with identical rule-set reuses the exact same `Arc<ManagedRuleSet>`
+        let rs_before = Arc::clone(&router.state.read().rule_sets.get("inline-geo").unwrap().set);
+        router.hot_reload(&route_v1).unwrap();
+        let rs_after = Arc::clone(&router.state.read().rule_sets.get("inline-geo").unwrap().set);
+        assert!(
+            Arc::ptr_eq(&rs_before, &rs_after),
+            "unchanged ManagedRuleSet must be reused across hot_reload without wiping data"
+        );
     }
 }

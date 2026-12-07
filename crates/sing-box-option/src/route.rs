@@ -725,12 +725,54 @@ pub struct GeoResourceOptions {
     pub download_detour: String,
 }
 
+fn default_blocklist_entry_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlocklistEntryOptions {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    /// `"ip"`, `"cidr"`, `"domain"`, or `"domain_suffix"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
+    #[serde(default = "default_blocklist_entry_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+impl Default for BlocklistEntryOptions {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: String::new(),
+            value: String::new(),
+            enabled: true,
+            note: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlocklistOptions {
+    /// `"default"` (TCP RST / ICMP Unreachable + DNS REFUSED) or `"drop"` (silent drop).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reject_mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<BlocklistEntryOptions>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geoip: Option<GeoResourceOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geosite: Option<GeoResourceOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocklist: Option<BlocklistOptions>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

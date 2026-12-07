@@ -665,6 +665,11 @@ struct DnsRouterState {
     reverse_mapping: bool,
 }
 
+/// Callback wired by `BoxRouter` to enforce highest-priority dynamic domain blocklist entries
+/// inside `DnsRouter::exchange` without creating a circular crate dependency.
+/// Returns `Some(true)` to silently drop the DNS query, `Some(false)` to return `REFUSED`, or `None` to allow.
+pub type DomainBlockChecker = Arc<dyn Fn(&InboundContext, &str) -> Option<bool> + Send + Sync>;
+
 /// Complete rule-driven DNS router (`dns.Router`) with hot-reload, reverse-mapping, FakeIP lookup,
 /// Hiddify `bypass_if_failed`, and Hiddify `ipv6_by_outbound`.
 pub struct DnsRouter {
@@ -674,6 +679,7 @@ pub struct DnsRouter {
     reverse_map: RwLock<HashMap<IpAddr, String>>,
     clash_mode: RwLock<String>,
     rule_sets: RwLock<Option<RuleSetResolver>>,
+    domain_block_checker: RwLock<Option<DomainBlockChecker>>,
     monitoring: Option<Arc<MonitoringHub>>,
     logger: ContextLogger,
 }
@@ -705,6 +711,7 @@ impl DnsRouter {
             reverse_map: RwLock::new(HashMap::new()),
             clash_mode: RwLock::new(String::new()),
             rule_sets: RwLock::new(None),
+            domain_block_checker: RwLock::new(None),
             monitoring,
             logger,
         }))
@@ -782,6 +789,10 @@ impl DnsRouter {
 
     pub fn set_rule_set_resolver(&self, resolver: RuleSetResolver) {
         *self.rule_sets.write() = Some(resolver);
+    }
+
+    pub fn set_domain_block_checker(&self, checker: DomainBlockChecker) {
+        *self.domain_block_checker.write() = Some(checker);
     }
 
     pub fn set_clash_mode(&self, mode: impl Into<String>) {
@@ -882,6 +893,22 @@ impl DnsRouter {
             ctx.query_type = q.qtype;
             if ctx.domain.is_empty() {
                 ctx.domain = normalize_fqdn(&q.name);
+            }
+        }
+
+        // Highest-priority dynamic global blocklist enforcement before any DNS routing rules.
+        if !ctx.domain.is_empty() {
+            let checker = self.domain_block_checker.read().clone();
+            if let Some(check) = checker {
+                if let Some(drop) = check(&ctx, &ctx.domain) {
+                    if drop {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "DNS query dropped by global blocklist",
+                        ));
+                    }
+                    return Ok(build_rcode_response(query, RCODE_REFUSED));
+                }
             }
         }
 
