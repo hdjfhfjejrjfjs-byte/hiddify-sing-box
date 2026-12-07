@@ -549,8 +549,16 @@ fn match_default_dns_rule(
         }
         if !dom_ok {
             for suf in raw.domain_suffix.iter() {
-                let clean = suf.trim_start_matches('.').to_ascii_lowercase();
-                if domain == clean || domain.ends_with(&format!(".{clean}")) {
+                let s = suf.trim().trim_end_matches('.').to_ascii_lowercase();
+                if s.is_empty() {
+                    continue;
+                }
+                let hit = if let Some(sub) = s.strip_prefix('.') {
+                    !sub.is_empty() && domain.ends_with(&s)
+                } else {
+                    domain == s || domain.ends_with(&format!(".{s}"))
+                };
+                if hit {
                     dom_ok = true;
                     break;
                 }
@@ -1546,5 +1554,84 @@ mod tests {
             router.lookup_reverse_mapping(expected_ip).as_deref(),
             Some("target.example")
         );
+    }
+
+    #[tokio::test]
+    async fn test_dns_domain_suffix_leading_dot_matches_subdomains_only() {
+        let dns_json = r#"{
+            "servers": [
+                {
+                    "type": "hosts",
+                    "tag": "hosts-ok",
+                    "predefined": {
+                        "blocked.test": ["203.0.113.10"],
+                        "sub.blocked.test": ["203.0.113.11"],
+                        "allblocked.test": ["203.0.113.12"],
+                        "sub.allblocked.test": ["203.0.113.13"]
+                    }
+                }
+            ],
+            "rules": [
+                {
+                    "domain_suffix": [".blocked.test"],
+                    "action": "predefined",
+                    "rcode": "REFUSED"
+                },
+                {
+                    "domain_suffix": ["allblocked.test"],
+                    "action": "predefined",
+                    "rcode": "REFUSED"
+                }
+            ],
+            "final": "hosts-ok"
+        }"#;
+        let opts: DNSOptions = serde_json::from_str(dns_json).unwrap();
+        let log_factory =
+            ObservableLogFactory::new_in_memory(sing_box_common::log::LogLevel::Warn);
+        let router = DnsRouter::from_options(&opts, None, None, log_factory.logger("dns")).unwrap();
+        let tok = CancelToken::new();
+
+        // `.blocked.test` blocks subdomains ONLY, not apex `blocked.test`
+        let sub_resp = router
+            .exchange(
+                &tok,
+                &DnsMessage::new_query("sub.blocked.test", QTYPE_A),
+                InboundContext::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sub_resp.rcode, RCODE_REFUSED);
+
+        let apex_resp = router
+            .exchange(
+                &tok,
+                &DnsMessage::new_query("blocked.test", QTYPE_A),
+                InboundContext::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(apex_resp.rcode, RCODE_NOERROR);
+        assert_eq!(apex_resp.answers.len(), 1);
+
+        // Bare `allblocked.test` blocks BOTH apex and subdomains
+        let all_apex = router
+            .exchange(
+                &tok,
+                &DnsMessage::new_query("allblocked.test", QTYPE_A),
+                InboundContext::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(all_apex.rcode, RCODE_REFUSED);
+
+        let all_sub = router
+            .exchange(
+                &tok,
+                &DnsMessage::new_query("sub.allblocked.test", QTYPE_A),
+                InboundContext::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(all_sub.rcode, RCODE_REFUSED);
     }
 }

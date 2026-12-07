@@ -276,13 +276,10 @@ fn match_default_route_rule(
         }
         let mut ok = raw.domain.iter().any(|d| normalize_fqdn(d) == domain);
         if !ok {
-            for suf in raw.domain_suffix.iter() {
-                let clean = suf.trim_start_matches('.').to_ascii_lowercase();
-                if domain == clean || domain.ends_with(&format!(".{clean}")) {
-                    ok = true;
-                    break;
-                }
-            }
+            ok = raw
+                .domain_suffix
+                .iter()
+                .any(|suf| domain_suffix_matches(&domain, suf));
         }
         if !ok {
             ok = raw
@@ -443,15 +440,34 @@ fn effective_ip_version(ctx: &InboundContext) -> u8 {
     }
 }
 
+/// Matches `domain` against sing-box `domain_suffix` semantics:
+/// - Leading `.` (`.example.com`): matches subdomains (`a.example.com`) only, NOT apex `example.com`.
+/// - Bare suffix (`example.com`): matches apex `example.com` AND any subdomain (`a.example.com`).
+pub fn domain_suffix_matches(domain: &str, suffix: &str) -> bool {
+    let suf = suffix.trim().trim_end_matches('.').to_ascii_lowercase();
+    if suf.is_empty() {
+        return false;
+    }
+    if let Some(sub) = suf.strip_prefix('.') {
+        !sub.is_empty() && domain.ends_with(&suf)
+    } else {
+        domain == suf || domain.ends_with(&format!(".{suf}"))
+    }
+}
+
 fn collect_dest_ips(ctx: &InboundContext) -> Vec<IpAddr> {
-    if !ctx.destination_addresses.is_empty() {
-        return ctx.destination_addresses.clone();
-    }
+    let mut out = Vec::with_capacity(ctx.destination_addresses.len() + 1);
     match ctx.destination.host {
-        SocksHost::Ipv4(v4) => vec![IpAddr::V4(v4)],
-        SocksHost::Ipv6(v6) => vec![IpAddr::V6(v6)],
-        _ => Vec::new(),
+        SocksHost::Ipv4(v4) => out.push(IpAddr::V4(v4)),
+        SocksHost::Ipv6(v6) => out.push(IpAddr::V6(v6)),
+        _ => {}
     }
+    for &ip in &ctx.destination_addresses {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
 }
 
 fn is_private_ip(ip: IpAddr) -> bool {
@@ -571,6 +587,23 @@ impl BoxRouter {
         }
         *self.state.write() = new_state;
         Ok(())
+    }
+
+    /// Re-evaluates every active connection against the current routing rules and closes only those
+    /// whose outbound was removed/replaced or whose routing decision changed (e.g. newly blocked).
+    pub fn close_connections_affected_by_reload(&self, invalid_outbounds: &[String]) -> usize {
+        self.connection_manager
+            .close_matching_connections(|ctx, current_outbound| {
+                if invalid_outbounds.iter().any(|t| t == current_outbound) {
+                    return true;
+                }
+                match self.select_sync(ctx) {
+                    RouteDecision::Reject { .. }
+                    | RouteDecision::Bypass
+                    | RouteDecision::HijackDns => true,
+                    RouteDecision::Outbound(new_ob) => new_ob.tag() != current_outbound,
+                }
+            })
     }
 
     pub fn connection_manager(&self) -> &Arc<ConnectionManager> {
@@ -841,25 +874,30 @@ impl BoxRouter {
                     .await;
                 }
                 RULE_ACTION_RESOLVE => {
-                    let dom = ctx.effective_domain().to_string();
-                    if !dom.is_empty() {
-                        let strat = if action.resolve.strategy == DomainStrategy::AsIs {
-                            None
-                        } else {
-                            Some(action.resolve.strategy)
-                        };
-                        match self
-                            .dns_router
-                            .lookup(cancel, &dom, ctx.clone(), strat)
-                            .await
-                        {
-                            Ok(ips) => {
-                                ctx.destination_addresses = ips;
-                            }
-                            Err(err) => {
-                                self.logger.warn(format!(
-                                    "resolve destination {dom}: {err}; routing it by its domain"
-                                ));
+                    // Only resolve domain destinations without addresses yet; a TUN connection
+                    // that already arrived with an IP destination must keep its real IP without
+                    // being polluted by CDN round-robin re-resolution.
+                    if ctx.destination.is_domain() && ctx.destination_addresses.is_empty() {
+                        let dom = ctx.effective_domain().to_string();
+                        if !dom.is_empty() {
+                            let strat = if action.resolve.strategy == DomainStrategy::AsIs {
+                                None
+                            } else {
+                                Some(action.resolve.strategy)
+                            };
+                            match self
+                                .dns_router
+                                .lookup(cancel, &dom, ctx.clone(), strat)
+                                .await
+                            {
+                                Ok(ips) => {
+                                    ctx.destination_addresses = ips;
+                                }
+                                Err(err) => {
+                                    self.logger.warn(format!(
+                                        "resolve destination {dom}: {err}; routing it by its domain"
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1179,14 +1217,21 @@ impl Router for BoxRouter {
                     apply_sniff_outcome(&mut ctx, &out);
                 }
                 RULE_ACTION_RESOLVE => {
-                    let dom = ctx.effective_domain().to_string();
-                    if !dom.is_empty() {
-                        if let Ok(ips) = self
-                            .dns_router
-                            .lookup(&cancel, &dom, ctx.clone(), None)
-                            .await
-                        {
-                            ctx.destination_addresses = ips;
+                    if ctx.destination.is_domain() && ctx.destination_addresses.is_empty() {
+                        let dom = ctx.effective_domain().to_string();
+                        if !dom.is_empty() {
+                            let strat = if action.resolve.strategy == DomainStrategy::AsIs {
+                                None
+                            } else {
+                                Some(action.resolve.strategy)
+                            };
+                            if let Ok(ips) = self
+                                .dns_router
+                                .lookup(&cancel, &dom, ctx.clone(), strat)
+                                .await
+                            {
+                                ctx.destination_addresses = ips;
+                            }
                         }
                     }
                 }
@@ -1887,5 +1932,141 @@ mod tests {
             &[],
         );
         assert_eq!(tcp_pm.action, PreMatchAction::Flow);
+    }
+
+    #[tokio::test]
+    async fn test_tracked_stream_wakes_idle_connection_on_close() {
+        let mgr = ConnectionManager::new();
+        let (peer_a, _peer_b) = tokio::io::duplex(256);
+        let ob = MockOutbound::new("direct", false);
+        let ctx = InboundContext {
+            inbound: "tun-in".into(),
+            inbound_type: "tun".into(),
+            network: "tcp".into(),
+            destination: Socksaddr::parse("17.57.145.134:5223"),
+            ..Default::default()
+        };
+        let mut tracked = mgr.routed_stream(Box::new(peer_a), &ctx, ob.as_ref());
+        let snaps = mgr.snapshots();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].metadata.destination_ip, "17.57.145.134");
+        let conn_id = snaps[0].id.clone();
+
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 32];
+            tracked.read(&mut buf).await
+        });
+
+        // Give reader task a moment to block inside poll_read with zero incoming traffic
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(mgr.close_connection(&conn_id));
+
+        let res = tokio::time::timeout(Duration::from_millis(200), reader)
+            .await
+            .expect("idle TrackedStream must wake immediately when cancelled")
+            .unwrap();
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn test_domain_suffix_leading_dot_and_collect_dest_ips_union() {
+        assert!(!domain_suffix_matches("example.com", ".example.com"));
+        assert!(domain_suffix_matches("a.example.com", ".example.com"));
+        assert!(domain_suffix_matches("a.b.example.com", ".example.com"));
+        assert!(!domain_suffix_matches("notexample.com", ".example.com"));
+        assert!(domain_suffix_matches("example.com", "example.com"));
+        assert!(domain_suffix_matches("a.example.com", "example.com"));
+        assert!(!domain_suffix_matches("notexample.com", "example.com"));
+
+        let ctx = InboundContext {
+            destination: Socksaddr::parse("17.57.145.134:5223"),
+            destination_addresses: vec![
+                "17.57.145.132".parse().unwrap(),
+                "17.57.145.134".parse().unwrap(),
+            ],
+            ..Default::default()
+        };
+        let ips = collect_dest_ips(&ctx);
+        assert_eq!(
+            ips,
+            vec![
+                "17.57.145.134".parse::<IpAddr>().unwrap(),
+                "17.57.145.132".parse::<IpAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_selective_reload_only_closes_newly_blocked_connections() {
+        let log_fac = ObservableLogFactory::new_in_memory(LogLevel::Warn);
+        let dns_opts: DNSOptions =
+            serde_json::from_str(r#"{"servers":[{"type":"local","tag":"local"}]}"#).unwrap();
+        let dns_router =
+            DnsRouter::from_options(&dns_opts, None, None, log_fac.logger("dns")).unwrap();
+
+        let ob_reg = Arc::new(SimpleOutboundRegistry::new());
+        let direct: Arc<dyn Outbound> = MockOutbound::new("direct", false);
+        ob_reg.register(Arc::clone(&direct));
+
+        let initial_route: RouteOptions =
+            serde_json::from_str(r#"{"rules":[],"final":"direct"}"#).unwrap();
+        let router = BoxRouter::from_options(
+            &initial_route,
+            ob_reg,
+            None,
+            dns_router,
+            None,
+            log_fac.logger("route"),
+        )
+        .unwrap();
+
+        let (s1, _p1) = tokio::io::duplex(64);
+        let (s2, _p2) = tokio::io::duplex(64);
+        let mut blocked_stream = router.connection_manager().routed_stream(
+            Box::new(s1),
+            &InboundContext {
+                network: "tcp".into(),
+                destination: Socksaddr::parse("17.57.145.134:5223"),
+                domain: "courier.push.apple.com".into(),
+                ..Default::default()
+            },
+            direct.as_ref(),
+        );
+        let mut allowed_stream = router.connection_manager().routed_stream(
+            Box::new(s2),
+            &InboundContext {
+                network: "tcp".into(),
+                destination: Socksaddr::parse("1.1.1.1:443"),
+                domain: "cloudflare.com".into(),
+                ..Default::default()
+            },
+            direct.as_ref(),
+        );
+
+        let updated_route: RouteOptions = serde_json::from_str(
+            r#"{
+                "rules": [
+                    { "ip_cidr": ["17.57.145.134/32"], "action": "reject", "method": "default" }
+                ],
+                "final": "direct"
+            }"#,
+        )
+        .unwrap();
+        router.hot_reload(&updated_route).unwrap();
+        let closed = router.close_connections_affected_by_reload(&[]);
+        assert_eq!(closed, 1);
+        assert_eq!(router.connection_manager().active_count(), 1);
+
+        let mut buf = [0u8; 8];
+        let err = blocked_stream.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+
+        // Unrelated connection must still be alive (times out waiting for peer data, not aborted)
+        let allowed_res = tokio::time::timeout(
+            Duration::from_millis(30),
+            allowed_stream.read(&mut buf),
+        )
+        .await;
+        assert!(allowed_res.is_err(), "unrelated connection must stay open");
     }
 }

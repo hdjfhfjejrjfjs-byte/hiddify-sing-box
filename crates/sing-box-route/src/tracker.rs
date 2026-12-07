@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use sing::{ArcPacketConn, AsyncPacketConn, AsyncStream, BoxStream, CancelToken, PacketBuf, Socksaddr};
 use sing_box_common::adapter::{ConnectionTracker, InboundContext, Outbound};
@@ -51,6 +52,7 @@ pub struct ConnectionSnapshot {
 struct ActiveConnection {
     id: String,
     metadata: ConnectionMetadataView,
+    context: InboundContext,
     upload: AtomicU64,
     download: AtomicU64,
     start_time_unix_ms: u64,
@@ -147,6 +149,27 @@ impl ConnectionManager {
             conn.cancel.cancel();
         }
         count
+    }
+
+    /// Closes only active connections for which `predicate(&ctx, current_outbound_tag)` returns `true`.
+    pub fn close_matching_connections<F>(&self, mut predicate: F) -> usize
+    where
+        F: FnMut(&InboundContext, &str) -> bool,
+    {
+        let mut map = self.core.active.write();
+        let to_close: Vec<String> = map
+            .iter()
+            .filter(|(_, conn)| predicate(&conn.context, &conn.outbound_tag))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut closed = 0usize;
+        for id in to_close {
+            if let Some(conn) = map.remove(&id) {
+                conn.cancel.cancel();
+                closed += 1;
+            }
+        }
+        closed
     }
 
     /// Exports V2Ray `StatsService` formatted counters (`inbound>>>tag>>>traffic>>>uplink`, etc.).
@@ -275,6 +298,7 @@ impl ConnectionManagerCore {
                 .destination
                 .socket_addr()
                 .map(|s| s.ip().to_string())
+                .or_else(|| ctx.destination_addresses.first().map(ToString::to_string))
                 .unwrap_or_default(),
             source_port: ctx.source.port.to_string(),
             destination_port: ctx.destination.port.to_string(),
@@ -293,6 +317,7 @@ impl ConnectionManagerCore {
         let entry = Arc::new(ActiveConnection {
             id: id.clone(),
             metadata,
+            context: ctx.clone(),
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),
             start_time_unix_ms: now_ms,
@@ -316,10 +341,14 @@ impl ConnectionTracker for ConnectionManager {
         outbound: &dyn Outbound,
     ) -> BoxStream {
         let entry = self.core.register_entry(ctx, outbound);
+        let cancel_tok = entry.cancel.clone();
         Box::new(TrackedStream {
             inner: stream,
             mgr: Arc::clone(&self.core),
             entry,
+            cancel_fut: Mutex::new(Box::pin(async move {
+                cancel_tok.cancelled().await;
+            })),
         })
     }
 
@@ -342,6 +371,7 @@ struct TrackedStream {
     inner: BoxStream,
     mgr: Arc<ConnectionManagerCore>,
     entry: Arc<ActiveConnection>,
+    cancel_fut: Mutex<Pin<Box<dyn Future<Output = ()> + Send + 'static>>>,
 }
 
 impl Drop for TrackedStream {
@@ -356,7 +386,7 @@ impl AsyncRead for TrackedStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.entry.cancel.is_cancelled() {
+        if self.entry.cancel.is_cancelled() || self.cancel_fut.lock().as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "connection closed by manager",
@@ -392,10 +422,22 @@ impl AsyncWrite for TrackedStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.entry.cancel.is_cancelled() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "connection closed by manager",
+            )));
+        }
         Pin::new(&mut *self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.entry.cancel.is_cancelled() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "connection closed by manager",
+            )));
+        }
         Pin::new(&mut *self.inner).poll_shutdown(cx)
     }
 }

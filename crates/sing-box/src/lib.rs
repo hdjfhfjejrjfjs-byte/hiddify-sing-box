@@ -1039,7 +1039,13 @@ impl Box {
             || !plan.result.outbounds.removed.is_empty()
             || !plan.result.outbounds.replaced.is_empty()
         {
-            self.router.connection_manager().close_all_connections();
+            let mut invalid_outbounds: Vec<String> = Vec::with_capacity(
+                plan.result.outbounds.removed.len() + plan.result.outbounds.replaced.len(),
+            );
+            invalid_outbounds.extend(plan.result.outbounds.removed.iter().cloned());
+            invalid_outbounds.extend(plan.result.outbounds.replaced.iter().cloned());
+            self.router
+                .close_connections_affected_by_reload(&invalid_outbounds);
         }
 
         // 5. Remove deleted outbounds/endpoints after route & DNS switch away from them
