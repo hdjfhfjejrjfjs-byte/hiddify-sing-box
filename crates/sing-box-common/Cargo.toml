@@ -7,10 +7,14 @@ description = "Core runtime traits, observable logger, dialer & finalmask chain,
 
 [dependencies]
 aes-gcm = "0.10"
+argon2 = "0.5"
 async-trait.workspace = true
 base64.workspace = true
+brotli = "7"
 bytes.workspace = true
+chacha20poly1305.workspace = true
 ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
+flate2.workspace = true
 hex.workspace = true
 hiddify-edgescan.workspace = true
 hiddify-net.workspace = true

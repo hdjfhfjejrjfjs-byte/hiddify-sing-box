@@ -421,6 +421,31 @@ impl AsyncStream for TlsTricksStream {
 // Pure-Rust REALITY Client & Server (`common/tls/reality_client.go` & `reality_server.go`)
 // ============================================================================
 
+/// Human-readable reason wrapped when a REALITY server rejects the client and answers as its
+/// camouflage site (`common/tls/h_reality_rejected.go` `ce4d81002` parity).
+pub const ERR_REALITY_REJECTED: &str = "the server did not accept this client and answered as its camouflage site: check the public key, short id and server name of the link, and the device clock";
+
+/// Resolves the effective REALITY `key_share` mode at `now_unix`: an empty option defaults to
+/// `"auto"` until `sunset::REALITY_CLASSICAL_KEY_SHARE` retires on `2027-03-15`, then `"hybrid"`
+/// (`common/tls/h_reality_keyshare_auto.go:realityKeyShare` `240cee695` parity).
+pub fn reality_key_share(option: &str, now_unix: i64) -> &str {
+    if !option.is_empty() {
+        return option;
+    }
+    if crate::sunset::REALITY_CLASSICAL_KEY_SHARE.enabled(now_unix) {
+        "auto"
+    } else {
+        "hybrid"
+    }
+}
+
+/// Reports whether a REALITY handshake error means the server answered as its camouflage site
+/// (valid or mismatched cert), so `key_share: auto` must NOT fall back to classical (`ce4d81002`).
+pub fn reality_answered(err: &io::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains(ERR_REALITY_REJECTED) || msg.contains("REALITY server verification failed")
+}
+
 #[derive(Default)]
 struct RealityKeyShareAuto {
     prefer_classical: AtomicBool,
@@ -494,8 +519,12 @@ impl RealityClientConnector {
         let mut short_id = [0u8; 8];
         short_id[..sid_vec.len()].copy_from_slice(&sid_vec);
 
-        let (classical, auto) = match reality.key_share.as_str() {
-            "" | "hybrid" => (false, None),
+        let effective_ks = reality_key_share(
+            reality.key_share.as_str(),
+            crate::sunset::now_unix_secs(),
+        );
+        let (classical, auto) = match effective_ks {
+            "hybrid" => (false, None),
             "classical" => (true, None),
             "auto" => {
                 let cache_key = format!("{}:{}", server_name, hex::encode(server_public_key));
@@ -1065,7 +1094,7 @@ impl TlsClientConnector for RealityClientConnector {
                 if !verified.load(Ordering::Acquire) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "REALITY server verification failed",
+                        format!("REALITY server verification failed: {ERR_REALITY_REJECTED}"),
                     ));
                 }
                 let negotiated_alpn = tls_stream.get_ref().1.alpn_protocol().map(|b| b.to_vec());
@@ -1076,7 +1105,27 @@ impl TlsClientConnector for RealityClientConnector {
                 }))
             }
             Err(e) => {
-                if e.kind() == io::ErrorKind::TimedOut {
+                // If the TLS peer answered with an x509 certificate error (camouflage site cert
+                // mismatch), wrap `ERR_REALITY_REJECTED` and do NOT trigger classical fallback.
+                let msg = e.to_string();
+                let is_cert_err = msg.contains("invalid peer certificate")
+                    || msg.contains("certificate")
+                    || msg.contains("NotValidForName")
+                    || msg.contains("UnknownIssuer");
+                if is_cert_err && !msg.contains(ERR_REALITY_REJECTED) {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("reality: {ERR_REALITY_REJECTED}: {e}"),
+                    ));
+                }
+                if !reality_answered(&e)
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::UnexpectedEof
+                    )
+                {
                     if let Some(ref auto) = self.auto {
                         auto.prefer_classical.store(true, Ordering::Release);
                     }

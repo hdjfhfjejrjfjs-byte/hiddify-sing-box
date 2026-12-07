@@ -45,6 +45,7 @@ pub struct HotReloadResult {
     pub route_final: bool,
     pub dns_final: bool,
     pub keep_top: bool,
+    pub monitoring_schedule: bool,
     pub log_level: bool,
 }
 
@@ -58,14 +59,18 @@ impl HotReloadResult {
             && !self.route_final
             && !self.dns_final
             && !self.keep_top
+            && !self.monitoring_schedule
     }
 }
 
-fn without_keep_top(exp: Option<&ExperimentalOptions>) -> Option<ExperimentalOptions> {
+fn without_reloadable_monitoring(exp: Option<&ExperimentalOptions>) -> Option<ExperimentalOptions> {
     let e = exp?;
     let mut rest = e.clone();
     if let Some(ref mut mon) = rest.monitoring {
         mon.keep_top = None;
+        mon.interval = Default::default();
+        mon.idle_timeout = Default::default();
+        mon.measure_jitter = false;
         if *mon == Default::default() {
             rest.monitoring = None;
         }
@@ -74,6 +79,22 @@ fn without_keep_top(exp: Option<&ExperimentalOptions>) -> Option<ExperimentalOpt
         None
     } else {
         Some(rest)
+    }
+}
+
+pub fn monitoring_schedule_options(options: &Options) -> sing_box_option::MonitoringOptions {
+    let Some(m) = options
+        .experimental
+        .as_ref()
+        .and_then(|e| e.monitoring.as_ref())
+    else {
+        return sing_box_option::MonitoringOptions::default();
+    };
+    sing_box_option::MonitoringOptions {
+        interval: m.interval,
+        idle_timeout: m.idle_timeout,
+        measure_jitter: m.measure_jitter,
+        ..Default::default()
     }
 }
 
@@ -160,7 +181,7 @@ pub fn check_hot_reload(old_options: &Options, new_options: &Options) -> Result<
             outbounds: Vec::new(),
             route: None,
             services: o.services.clone(),
-            experimental: without_keep_top(o.experimental.as_ref()),
+            experimental: without_reloadable_monitoring(o.experimental.as_ref()),
         }
     };
 
@@ -571,6 +592,10 @@ pub fn plan_hot_reload(old_options: &Options, new_options: &Options) -> Result<H
     result.dns_final = old_dns.final_server != new_dns.final_server;
 
     result.keep_top = content_changed(&keep_top_options(old_options), &keep_top_options(new_options))?;
+    result.monitoring_schedule = content_changed(
+        &monitoring_schedule_options(old_options),
+        &monitoring_schedule_options(new_options),
+    )?;
 
     let old_level = effective_log_level(old_options.log.as_ref())?;
     let log_level = effective_log_level(new_options.log.as_ref())?;

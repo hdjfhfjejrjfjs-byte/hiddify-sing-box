@@ -1735,8 +1735,8 @@ impl Dialer for HInvalidOutbound {
         _destination: &Socksaddr,
     ) -> io::Result<BoxStream> {
         Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            self.message.clone(),
+            io::ErrorKind::PermissionDenied,
+            format!("operation not permitted: {}", self.message),
         ))
     }
 
@@ -1746,8 +1746,8 @@ impl Dialer for HInvalidOutbound {
         _destination: &Socksaddr,
     ) -> io::Result<ArcPacketConn> {
         Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            self.message.clone(),
+            io::ErrorKind::PermissionDenied,
+            format!("operation not permitted: {}", self.message),
         ))
     }
 }

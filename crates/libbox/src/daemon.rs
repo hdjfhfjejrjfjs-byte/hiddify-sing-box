@@ -92,6 +92,8 @@ pub struct StartedService {
     oom_killer_enabled: bool,
     oom_memory_limit: u64,
     paused: AtomicBool,
+    start_interrupted: AtomicBool,
+    cancel_starting: Mutex<Option<CancelToken>>,
     last_error: Mutex<Option<String>>,
 }
 
@@ -113,8 +115,19 @@ impl StartedService {
             oom_killer_enabled,
             oom_memory_limit,
             paused: AtomicBool::new(false),
+            start_interrupted: AtomicBool::new(false),
+            cancel_starting: Mutex::new(None),
             last_error: Mutex::new(None),
         })
+    }
+
+    /// Interrupts a `start_or_reload_service` call even while its `SingBox` is still being built
+    /// (`daemon/started_service.go:InterruptStart` `5e744a8cc` parity).
+    pub fn interrupt_start(&self) {
+        self.start_interrupted.store(true, Ordering::Release);
+        if let Some(cancel) = self.cancel_starting.lock().as_ref() {
+            cancel.cancel();
+        }
     }
 
     pub fn instance(&self) -> Option<Arc<DaemonInstance>> {
@@ -194,6 +207,10 @@ impl StartedService {
             let _ = current.box_instance.close().await;
         }
 
+        let start_cancel = CancelToken::new();
+        self.start_interrupted.store(false, Ordering::Release);
+        *self.cancel_starting.lock() = Some(start_cancel.clone());
+
         let hooks_opt = if self.has_custom_platform {
             let _ = self.hooks_bridge.start_monitor();
             Some(Arc::clone(&self.hooks_bridge)
@@ -201,8 +218,42 @@ impl StartedService {
         } else {
             None
         };
-        let new_box = Arc::new(SingBox::new_with_platform(options, hooks_opt)?);
-        if let Err(err) = new_box.start().await {
+        let new_box = match SingBox::new_with_platform(options, hooks_opt) {
+            Ok(b) => Arc::new(b),
+            Err(err) => {
+                *self.cancel_starting.lock() = None;
+                if self.has_custom_platform {
+                    self.hooks_bridge.stop_monitor();
+                }
+                return Err(err);
+            }
+        };
+        if self.start_interrupted.load(Ordering::Acquire) || start_cancel.is_cancelled() {
+            *self.cancel_starting.lock() = None;
+            self.start_interrupted.store(false, Ordering::Release);
+            let _ = new_box.close().await;
+            if self.has_custom_platform {
+                self.hooks_bridge.stop_monitor();
+            }
+            return Ok(());
+        }
+        let start_res = tokio::select! {
+            biased;
+            _ = start_cancel.cancelled() => {
+                Err("start interrupted".to_string())
+            }
+            res = new_box.start() => res,
+        };
+        *self.cancel_starting.lock() = None;
+        if self.start_interrupted.swap(false, Ordering::AcqRel) {
+            let _ = new_box.close().await;
+            if self.has_custom_platform {
+                self.hooks_bridge.stop_monitor();
+            }
+            return Ok(());
+        }
+        if let Err(err) = start_res {
+            let _ = new_box.close().await;
             if self.has_custom_platform {
                 self.hooks_bridge.stop_monitor();
             }

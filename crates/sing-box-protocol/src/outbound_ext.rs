@@ -781,6 +781,11 @@ fn resolve_psiphon_config_bytes(raw_value: &str) -> Result<(Vec<u8>, bool), Stri
     if value.is_empty() || value == "{}" {
         return Ok((b"{}".to_vec(), used_fallback_hiddify));
     }
+    if sing_box_common::secret::is_sealed(value) {
+        let plain = sing_box_common::secret::open(value, "")
+            .map_err(|e| format!("open sealed psiphon config: {e}"))?;
+        return Ok((plain, false));
+    }
     if value.starts_with('{') {
         return Ok((value.as_bytes().to_vec(), false));
     }
@@ -1543,11 +1548,23 @@ impl DnsttOutbound {
         opts: &DnsttOptions,
         ctx: &ProtocolContext,
     ) -> Result<Arc<Self>, String> {
-        if opts.domain.is_empty() {
+        // Trim whitespace/newlines pasted from a panel or file (`d50a680b4` parity)
+        // and fail invalid public keys at creation instead of on every connection.
+        let domain = opts.domain.trim().to_string();
+        let pubkey_hex = opts.public_key.trim().to_string();
+        if domain.is_empty() {
             return Err("dnstt: missing tunnel domain".into());
         }
-        if opts.public_key.is_empty() {
+        if pubkey_hex.is_empty() {
             return Err("dnstt: missing public key".into());
+        }
+        let decoded_pk = hex::decode(&pubkey_hex)
+            .map_err(|e| format!("invalid tunnel server: decode public key: {e}"))?;
+        if decoded_pk.len() != 32 {
+            return Err(format!(
+                "invalid tunnel server: public key must be 32 bytes (64 hex chars), got {} bytes",
+                decoded_pk.len()
+            ));
         }
         let deps = if opts.dialer.detour.is_empty() {
             Vec::new()
@@ -1569,8 +1586,8 @@ impl DnsttOutbound {
             );
         }
         let mut cfg = VayClientConfig {
-            domain: opts.domain.clone(),
-            pubkey_hex: opts.public_key.clone(),
+            domain,
+            pubkey_hex,
             resolvers,
             dialer: Some(dialer),
             record_type: if opts.record_type.is_empty() {
@@ -1645,7 +1662,19 @@ impl Dialer for DnsttOutbound {
         destination: &Socksaddr,
     ) -> io::Result<BoxStream> {
         let tun = self.ensure_tunnel().await?;
-        let mut s = tun.open_stream().await?;
+        let mut s = match tun.open_stream().await {
+            Ok(s) => s,
+            Err(e) => {
+                // Drop and close the dead shared tunnel so the next stream rebuilds it
+                // instead of failing until restart (`c9bd2bcd7` parity).
+                let mut g = self.tunnel.lock().await;
+                if let Some(old) = g.take() {
+                    old.close();
+                }
+                self.last_err.set(Some(e.to_string()));
+                return Err(e);
+            }
+        };
         // VayDNS/dnstt streams speak standard SOCKS5 CONNECT on each smux stream
         client_handshake_v5(&mut s, CMD_CONNECT, destination, "", "").await?;
         let _ = SocksVersion::V5;
@@ -1705,12 +1734,16 @@ impl Outbound for DnsttOutbound {
     fn status_error(&self) -> Option<String> {
         self.last_err.get()
     }
+    fn fixed_target(&self) -> bool {
+        true
+    }
 }
 
 pub struct MasterDnsOutbound {
     tag: String,
     networks: Vec<String>,
     deps: Vec<String>,
+    fixed_target: bool,
     client: Arc<MasterDnsClient>,
     tracker: StatusTracker,
     cancel: Mutex<CancelToken>,
@@ -1789,6 +1822,7 @@ impl MasterDnsOutbound {
             tag,
             networks: vec!["tcp".into(), "udp".into()],
             deps,
+            fixed_target: opts.mode.trim().eq_ignore_ascii_case("tcp"),
             client,
             tracker: StatusTracker::new(),
             cancel: Mutex::new(CancelToken::new()),
@@ -1850,6 +1884,9 @@ impl Outbound for MasterDnsOutbound {
     }
     fn status(&self) -> ProxyStatus {
         self.tracker.status(self.client.ready())
+    }
+    fn fixed_target(&self) -> bool {
+        self.fixed_target
     }
 }
 

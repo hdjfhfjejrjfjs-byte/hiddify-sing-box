@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -18,6 +19,8 @@ use url::Url;
 use crate::adapter::Outbound;
 
 pub const DEFAULT_URLTEST_URL: &str = "https://www.gstatic.com/generate_204";
+const DEFAULT_MONITORING_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const DEFAULT_MONITORING_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Sentinel delay recorded when a URL test fails or times out (`common/monitoring.TimeoutDelay` parity).
 pub const TIMEOUT_DELAY: u16 = 65535;
 /// Freshness window within which `SelectOutbound` skips re-probing an already-measured healthy leaf (`h_selected.go` parity).
@@ -274,7 +277,10 @@ pub struct MonitoringHub {
     on_demand_timeouts: Vec<Duration>,
     unified_delay: bool,
     verify_ipv6: bool,
-    measure_jitter: bool,
+    interval_ms: AtomicU64,
+    idle_timeout_ms: AtomicU64,
+    measure_jitter: AtomicBool,
+    named_group_members: RwLock<HashSet<String>>,
     histories: RwLock<HashMap<String, URLTestHistory>>,
     confirmed_histories: RwLock<HashMap<String, URLTestHistory>>,
     ipv6_support: RwLock<HashMap<String, bool>>,
@@ -283,10 +289,25 @@ pub struct MonitoringHub {
     selection_tx: broadcast::Sender<String>,
 }
 
+fn schedule_durations(opts: &MonitoringOptions) -> (Duration, Duration) {
+    let interval = opts
+        .interval
+        .as_duration()
+        .filter(|d| !d.is_zero())
+        .unwrap_or(DEFAULT_MONITORING_INTERVAL);
+    let idle = opts
+        .idle_timeout
+        .as_duration()
+        .filter(|d| !d.is_zero())
+        .unwrap_or(DEFAULT_MONITORING_IDLE_TIMEOUT);
+    (interval, idle)
+}
+
 impl MonitoringHub {
     pub fn new(options: Option<&MonitoringOptions>, unified_delay: bool) -> Arc<Self> {
         let default_opts = MonitoringOptions::default();
         let opts = options.unwrap_or(&default_opts);
+        let (interval, idle_timeout) = schedule_durations(opts);
 
         let urls = if opts.urls.is_empty() {
             vec![DEFAULT_URLTEST_URL.to_string()]
@@ -319,7 +340,10 @@ impl MonitoringHub {
             on_demand_timeouts,
             unified_delay,
             verify_ipv6: opts.verify_ipv6,
-            measure_jitter: opts.measure_jitter,
+            interval_ms: AtomicU64::new(interval.as_millis() as u64),
+            idle_timeout_ms: AtomicU64::new(idle_timeout.as_millis() as u64),
+            measure_jitter: AtomicBool::new(opts.measure_jitter),
+            named_group_members: RwLock::new(HashSet::new()),
             histories: RwLock::new(HashMap::new()),
             confirmed_histories: RwLock::new(HashMap::new()),
             ipv6_support: RwLock::new(ipv6_init),
@@ -327,6 +351,49 @@ impl MonitoringHub {
             tx,
             selection_tx,
         })
+    }
+
+    pub fn interval(&self) -> Duration {
+        Duration::from_millis(self.interval_ms.load(Ordering::Acquire))
+    }
+
+    pub fn idle_timeout(&self) -> Duration {
+        Duration::from_millis(self.idle_timeout_ms.load(Ordering::Acquire))
+    }
+
+    /// Hot-reloads `interval`, `idle_timeout`, and `measure_jitter` without restarting the core
+    /// (`common/monitoring/h_schedule.go:SetSchedule` `1b5a7b6d6` parity).
+    /// Returns `(interval_changed, jitter_turned_on)`.
+    pub fn set_schedule(&self, options: &MonitoringOptions) -> (bool, bool) {
+        let (interval, idle) = schedule_durations(options);
+        let new_interval_ms = interval.as_millis() as u64;
+        let old_interval_ms = self.interval_ms.swap(new_interval_ms, Ordering::AcqRel);
+        self.idle_timeout_ms
+            .store(idle.as_millis() as u64, Ordering::Release);
+        let was_jitter = self
+            .measure_jitter
+            .swap(options.measure_jitter, Ordering::AcqRel);
+        let interval_changed = old_interval_ms != new_interval_ms;
+        let jitter_on = !was_jitter && options.measure_jitter;
+        if jitter_on {
+            let mut guard = self.histories.write();
+            for h in guard.values_mut() {
+                h.is_from_cache = true;
+            }
+        }
+        (interval_changed, jitter_on)
+    }
+
+    /// Records the set of outbound tags listed in any named routing group (`0950b6d05` parity).
+    pub fn set_named_group_members(&self, members: HashSet<String>) {
+        *self.named_group_members.write() = members;
+    }
+
+    /// Reports whether `outbound` is tested by opening a connection instead of an HTTP URL test:
+    /// fixed-target tunnel (`DNSTT`, `MasterDNS` tcp mode) that is NOT listed in any named group
+    /// (`common/monitoring/h_fixed_target.go:testsByConnection` `0950b6d05` parity).
+    pub fn tests_by_connection(&self, outbound: &dyn Outbound) -> bool {
+        outbound.fixed_target() && !self.named_group_members.read().contains(outbound.tag())
     }
 
     pub fn keep_top(&self) -> &KeepTopController {
@@ -551,7 +618,7 @@ impl MonitoringHub {
     }
 
     pub fn measure_jitter_enabled(&self) -> bool {
-        self.measure_jitter
+        self.measure_jitter.load(Ordering::Acquire)
     }
 
     fn timeout_factor(&self, outbound: &dyn Outbound) -> u32 {
@@ -637,7 +704,7 @@ impl MonitoringHub {
 
         // 3. Optional jitter measurement (`measure_jitter`, `a558b3846` parity)
         let mut final_jitter = known_jitter;
-        if self.measure_jitter
+        if self.measure_jitter.load(Ordering::Acquire)
             && !cancel.is_cancelled()
             && !matches!(outbound.outbound_type(), "block" | "dns")
         {
@@ -713,6 +780,12 @@ impl MonitoringHub {
             .get(outbound.tag())
             .is_some_and(|h| h.is_alive() && !h.is_from_cache);
         let factor = self.timeout_factor(outbound.as_ref());
+        if self.tests_by_connection(outbound.as_ref()) {
+            let timeout = self.url_test_timeout.saturating_mul(factor);
+            return self
+                .connection_test_outbound(cancel, outbound, &primary_url, timeout)
+                .await;
+        }
 
         let base_slice = if worked && self.on_demand_timeouts.len() > 1 {
             &self.on_demand_timeouts[1..]
@@ -812,6 +885,82 @@ impl MonitoringHub {
         }
     }
 
+    async fn connection_test_outbound(
+        &self,
+        cancel: &CancelToken,
+        outbound: &Arc<dyn Outbound>,
+        test_url: &str,
+        timeout: Duration,
+    ) -> io::Result<u16> {
+        let dest = url_destination(test_url);
+        let start = Instant::now();
+        let res = tokio::time::timeout(timeout, outbound.dial_stream(cancel, &dest)).await;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        match res {
+            Ok(Ok(stream)) => {
+                drop(stream);
+                let delay = (start.elapsed().as_millis() as u64)
+                    .clamp(1, (TIMEOUT_DELAY - 1) as u64) as u16;
+                self.record_history(
+                    outbound.tag(),
+                    URLTestHistory {
+                        timestamp_unix_ms: now_ms,
+                        delay_ms: delay,
+                        jitter_ms: 0,
+                        tentative: false,
+                        ipv6: self.outbound_ipv6_supported(outbound.tag()),
+                        exit_ip: None,
+                        country_code: String::new(),
+                        ip_info: None,
+                        is_from_cache: false,
+                        error: None,
+                    },
+                );
+                Ok(delay)
+            }
+            Ok(Err(e)) => {
+                self.record_history(
+                    outbound.tag(),
+                    URLTestHistory {
+                        timestamp_unix_ms: now_ms,
+                        delay_ms: TIMEOUT_DELAY,
+                        jitter_ms: 0,
+                        tentative: false,
+                        ipv6: self.outbound_ipv6_supported(outbound.tag()),
+                        exit_ip: None,
+                        country_code: String::new(),
+                        ip_info: None,
+                        is_from_cache: false,
+                        error: Some(e.to_string()),
+                    },
+                );
+                Err(e)
+            }
+            Err(_) => {
+                let err = io::Error::new(io::ErrorKind::TimedOut, "connection test timeout");
+                self.record_history(
+                    outbound.tag(),
+                    URLTestHistory {
+                        timestamp_unix_ms: now_ms,
+                        delay_ms: TIMEOUT_DELAY,
+                        jitter_ms: 0,
+                        tentative: false,
+                        ipv6: self.outbound_ipv6_supported(outbound.tag()),
+                        exit_ip: None,
+                        country_code: String::new(),
+                        ip_info: None,
+                        is_from_cache: false,
+                        error: Some(err.to_string()),
+                    },
+                );
+                Err(err)
+            }
+        }
+    }
+
     /// Runs an HTTP(S) latency probe (`URLTest`) over `outbound`, emits the interim ping immediately,
     /// and resolves live exit-IP + GeoIP metadata over the same proxy outbound when not yet known
     /// in this run (`outbound_monitoring.go` 1:1 parity).
@@ -834,6 +983,16 @@ impl MonitoringHub {
         };
 
         let factor = self.timeout_factor(outbound.as_ref());
+        if self.tests_by_connection(outbound.as_ref()) {
+            let primary = candidate_urls
+                .first()
+                .map(String::as_str)
+                .unwrap_or(DEFAULT_URLTEST_URL);
+            let timeout = self.url_test_timeout.saturating_mul(factor);
+            return self
+                .connection_test_outbound(cancel, outbound, primary, timeout)
+                .await;
+        }
         let is_chained = factor > 1;
         let had_fresh_ok = self
             .histories
@@ -948,7 +1107,33 @@ enum IpInfoProviderKind {
     IpApiCom,
     CountryIs,
     MyIpIo,
+    IpLeak,
     CloudflareTrace,
+}
+
+/// Parses `test_url` into its host:port destination (`common/monitoring/h_fixed_target.go:urlDestination` parity).
+pub fn url_destination(test_url: &str) -> Socksaddr {
+    let Ok(u) = Url::parse(test_url) else {
+        return Socksaddr::empty();
+    };
+    let Some(host) = u.host_str() else {
+        return Socksaddr::empty();
+    };
+    let port = u
+        .port()
+        .unwrap_or(if u.scheme().eq_ignore_ascii_case("https") {
+            443
+        } else {
+            80
+        });
+    if let Ok(ip) = host.trim_matches(&['[', ']'][..]).parse::<IpAddr>() {
+        Socksaddr::from_ip(ip, port)
+    } else {
+        Socksaddr {
+            host: sing::SocksHost::Fqdn(host.to_string()),
+            port,
+        }
+    }
 }
 
 const PRIMARY_IPINFO_PROVIDERS: &[(&str, &str, IpInfoProviderKind)] = &[
@@ -986,6 +1171,11 @@ const PRIMARY_IPINFO_PROVIDERS: &[(&str, &str, IpInfoProviderKind)] = &[
         "https://api.my-ip.io/v2/ip.json",
         DEFAULT_IPINFO_USER_AGENT,
         IpInfoProviderKind::MyIpIo,
+    ),
+    (
+        "https://ipleak.net/json/",
+        DEFAULT_IPINFO_USER_AGENT,
+        IpInfoProviderKind::IpLeak,
     ),
 ];
 
@@ -1356,6 +1546,17 @@ fn parse_provider_body(body: &[u8], kind: IpInfoProviderKind) -> io::Result<Prox
                 info.asn = parse_asn_value(asn_obj.get("number"));
                 info.org = json_str_field(asn_obj, &["name"]);
             }
+        }
+        IpInfoProviderKind::IpLeak => {
+            info.ip = json_str_field(obj, &["ip"]);
+            info.country_code = json_str_field(obj, &["country_code"]).to_ascii_uppercase();
+            info.region = json_str_field(obj, &["region_name"]);
+            info.city = json_str_field(obj, &["city_name"]);
+            info.asn = parse_asn_value(obj.get("as_number"));
+            info.org = json_str_field(obj, &["isp_name"]);
+            info.latitude = json_f64_field(obj, &["latitude"]);
+            info.longitude = json_f64_field(obj, &["longitude"]);
+            info.postal_code = json_str_field(obj, &["postal_code"]);
         }
         IpInfoProviderKind::CloudflareTrace => unreachable!(),
     }

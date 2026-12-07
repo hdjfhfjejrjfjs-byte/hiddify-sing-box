@@ -89,6 +89,7 @@ pub const TYPE_VLESS: &str = "vless";
 pub const TYPE_TUIC: &str = "tuic";
 pub const TYPE_HYSTERIA2: &str = "hysteria2";
 pub const TYPE_JUICITY: &str = "juicity";
+pub const TYPE_SHADOWQUIC: &str = "shadowquic";
 pub const TYPE_OPENCONNECT: &str = "openconnect";
 pub const TYPE_OPENVPN_CLIENT: &str = "openvpn-client";
 pub const TYPE_OPENVPN_SERVER: &str = "openvpn-server";
@@ -166,6 +167,7 @@ pub fn proxy_display_name(proxy_type: &str) -> &'static str {
         TYPE_TUIC => "TUIC",
         TYPE_HYSTERIA2 => "Hysteria2",
         TYPE_JUICITY => "Juicity",
+        TYPE_SHADOWQUIC => "ShadowQUIC",
         TYPE_OPENCONNECT => "OpenConnect",
         TYPE_OPENVPN_CLIENT | TYPE_OPENVPN_SERVER => "OpenVPN",
         TYPE_MASQUE_CLIENT | TYPE_MASQUE_SERVER | TYPE_MASQUE => "MASQUE",

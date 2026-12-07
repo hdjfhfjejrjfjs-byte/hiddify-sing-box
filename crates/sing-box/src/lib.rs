@@ -800,10 +800,23 @@ impl Box {
             }
         }
 
+        self.sync_monitoring_group_members();
         self.log_factory
             .logger("box")
             .info("sing-box started (100% pure Rust)");
         Ok(())
+    }
+
+    fn sync_monitoring_group_members(&self) {
+        let mut members = std::collections::HashSet::new();
+        for ob in self.registry.outbounds() {
+            if let Some(grp) = ob.as_group() {
+                for m in grp.all_members() {
+                    members.insert(m);
+                }
+            }
+        }
+        self.monitoring.set_named_group_members(members);
     }
 
     async fn run_stage_core(&self, stage: StartStage) -> Result<(), String> {
@@ -1097,10 +1110,15 @@ impl Box {
             }
         }
 
+        if plan.result.monitoring_schedule {
+            let sched = hotreload::monitoring_schedule_options(&new_options);
+            self.monitoring.set_schedule(&sched);
+        }
         if plan.result.keep_top {
             self.monitoring
                 .update_keep_top(hotreload::keep_top_options(&new_options));
         }
+        self.sync_monitoring_group_members();
 
         *self.running_options.write() = new_options;
         self.monitoring.signal_change("");

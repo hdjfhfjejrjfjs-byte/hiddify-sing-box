@@ -325,6 +325,12 @@ pub trait Outbound: Dialer + Lifecycle {
         None
     }
 
+    /// Reports whether every connection dialed through this outbound is forwarded by the server
+    /// to a single fixed target regardless of destination (`adapter/h_fixed_target.go` `0950b6d05` parity).
+    fn fixed_target(&self) -> bool {
+        false
+    }
+
     fn close_idle_connections(&self) {}
 }
 

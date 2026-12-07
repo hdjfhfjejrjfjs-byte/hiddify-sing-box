@@ -20,6 +20,7 @@ use crate::constant::{
     TYPE_CALL, TYPE_CCM, TYPE_CLOUDFLARE_ORIGIN_CA, TYPE_CLOUDFLARED, TYPE_CUSTOM, TYPE_DERP,
     TYPE_DIRECT, TYPE_DNS, TYPE_DNSTT, TYPE_FALLBACK, TYPE_GOOSE_RELAY, TYPE_HINVALID_CONFIG,
     TYPE_HTTP, TYPE_HYSTERIA, TYPE_HYSTERIA_REALM, TYPE_HYSTERIA2, TYPE_JUICITY,
+    TYPE_SHADOWQUIC,
     TYPE_LEGACY_WIREGUARD, TYPE_MASQUE, TYPE_MASQUE_CLIENT, TYPE_MASQUE_SERVER, TYPE_MASTER_DNS,
     TYPE_MIERU, TYPE_MIXED, TYPE_NAIVE, TYPE_OCM, TYPE_OOM_KILLER, TYPE_OPENCONNECT,
     TYPE_OPENVPN_CLIENT, TYPE_OPENVPN_SERVER, TYPE_PSIPHON, TYPE_REDIRECT, TYPE_RESOLVED,
@@ -1226,6 +1227,45 @@ pub struct JuicityInboundOptions {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ShadowQUICUser {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowQUICJLSUpstream {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub address: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detour: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowQUICInboundOptions {
+    #[serde(skip)]
+    pub listen: ListenOptions,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<ShadowQUICUser>,
+    #[serde(default)]
+    pub jls_upstream: ShadowQUICJLSUpstream,
+    #[serde(default, skip_serializing_if = "Listable::is_empty")]
+    pub alpn: Listable<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub congestion_control: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub zero_rtt_handshake: bool,
+    #[serde(default, skip_serializing_if = "GoDuration::is_zero")]
+    pub idle_timeout: GoDuration,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnyTLSInboundOptions {
     #[serde(skip)]
     pub listen: ListenOptions,
@@ -1916,6 +1956,31 @@ pub struct JuicityOutboundOptions {
     pub tls: Option<OutboundTLSOptions>,
     #[serde(skip)]
     pub quic: QUICOptions,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowQUICOutboundOptions {
+    #[serde(skip)]
+    pub dialer: DialerOptions,
+    #[serde(skip)]
+    pub server: ServerOptions,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server_name: String,
+    #[serde(default, skip_serializing_if = "Listable::is_empty")]
+    pub alpn: Listable<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub congestion_control: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub udp_over_stream: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub zero_rtt_handshake: bool,
+    #[serde(default, skip_serializing_if = "NetworkList::is_empty")]
+    pub network: NetworkList,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -3310,6 +3375,7 @@ pub enum InboundSpecific {
     Hysteria2(Box<Hysteria2InboundOptions>),
     TUIC(Box<TUICInboundOptions>),
     Juicity(Box<JuicityInboundOptions>),
+    ShadowQUIC(Box<ShadowQUICInboundOptions>),
     AnyTLS(Box<AnyTLSInboundOptions>),
     ShadowTLS(Box<ShadowTLSInboundOptions>),
     Snell(Box<SnellInboundOptions>),
@@ -3420,6 +3486,9 @@ impl Serialize for Inbound {
                 .map_err(serde::ser::Error::custom)?,
             InboundSpecific::Juicity(o) => serialize_with_listen(o, &o.listen, Some(&o.quic))
                 .map_err(serde::ser::Error::custom)?,
+            InboundSpecific::ShadowQUIC(o) => {
+                serialize_with_listen(o, &o.listen, None).map_err(serde::ser::Error::custom)?
+            }
             InboundSpecific::AnyTLS(o) => {
                 serialize_with_listen(o, &o.listen, None).map_err(serde::ser::Error::custom)?
             }
@@ -3658,6 +3727,14 @@ fn parse_inbound_specific(
             o.quic = quic;
             Ok(InboundSpecific::Juicity(Box::new(o)))
         }
+        TYPE_SHADOWQUIC => {
+            let listen = take_listen_strict(obj)?;
+            let mut o: ShadowQUICInboundOptions =
+                serde_json::from_value(Value::Object(std::mem::take(obj)))
+                    .map_err(|e| e.to_string())?;
+            o.listen = listen;
+            Ok(InboundSpecific::ShadowQUIC(Box::new(o)))
+        }
         TYPE_ANYTLS => {
             let listen = take_listen_strict(obj)?;
             let mut o: AnyTLSInboundOptions =
@@ -3766,6 +3843,7 @@ pub enum OutboundSpecific {
     Hysteria2(Box<Hysteria2OutboundOptions>),
     TUIC(Box<TUICOutboundOptions>),
     Juicity(Box<JuicityOutboundOptions>),
+    ShadowQUIC(Box<ShadowQUICOutboundOptions>),
     AnyTLS(Box<AnyTLSOutboundOptions>),
     ShadowTLS(Box<ShadowTLSOutboundOptions>),
     Snell(Box<SnellOutboundOptions>),
@@ -3884,6 +3962,10 @@ impl Serialize for Outbound {
             }
             OutboundSpecific::Juicity(o) => {
                 serialize_with_dialer(o, &o.dialer, Some(&o.server), Some(&o.quic))
+                    .map_err(serde::ser::Error::custom)?
+            }
+            OutboundSpecific::ShadowQUIC(o) => {
+                serialize_with_dialer(o, &o.dialer, Some(&o.server), None)
                     .map_err(serde::ser::Error::custom)?
             }
             OutboundSpecific::AnyTLS(o) => {
@@ -4181,6 +4263,16 @@ fn parse_outbound_specific(
             o.server = server;
             o.quic = quic;
             Ok(OutboundSpecific::Juicity(Box::new(o)))
+        }
+        TYPE_SHADOWQUIC => {
+            let dialer = take_dialer_strict(obj, &[])?;
+            let server = take_server_strict(obj)?;
+            let mut o: ShadowQUICOutboundOptions =
+                serde_json::from_value(Value::Object(std::mem::take(obj)))
+                    .map_err(|e| e.to_string())?;
+            o.dialer = dialer;
+            o.server = server;
+            Ok(OutboundSpecific::ShadowQUIC(Box::new(o)))
         }
         TYPE_ANYTLS => {
             let dialer = take_dialer_strict(obj, &[])?;

@@ -819,6 +819,43 @@ const DEFAULT_WARP_PUBKEY: &str = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
 const MASQUE_ENDPOINT_PUBLIC_KEY: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG7SxI8tsW8OR1A5tv/zCzVbCRRh2t87/kxnP6lAy0lkr7qYwu+ox+k3dr6w==";
 const WARP_CONNECT_URI: &str = "https://cloudflareaccess.com";
 const WARP_CONNECT_SNI: &str = "consumer-masque.cloudflareclient.com";
+
+/// Built-in MASQUE TLS server-name noise presets (`hiddify/warpscan/noise.go` `a8a38a0c9` parity).
+/// `tgju.org` is tried before `www.speedtest.net` when `search_noise` is enabled.
+pub const MASQUE_NOISE_PRESETS: &[(&str, &str)] = &[
+    ("tgju", "tgju.org"),
+    ("speedtest", "www.speedtest.net"),
+];
+
+/// Returns the ordered list of TLS server names a MASQUE auto probe tries: configured `base_sni`,
+/// plus built-in noise presets when `search_noise` is enabled (`198461b34` parity).
+pub fn masque_probe_server_names(base_sni: &str, search_noise: bool, presets: &[String]) -> Vec<String> {
+    let primary = if base_sni.trim().is_empty() {
+        WARP_CONNECT_SNI.to_string()
+    } else {
+        base_sni.trim().to_string()
+    };
+    let mut out = vec![primary.clone()];
+    if !search_noise {
+        return out;
+    }
+    let names: Vec<&str> = if presets.is_empty() {
+        MASQUE_NOISE_PRESETS.iter().map(|(n, _)| *n).collect()
+    } else {
+        presets.iter().map(String::as_str).collect()
+    };
+    for name in names {
+        if let Some((_, sni)) = MASQUE_NOISE_PRESETS
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
+            if !out.iter().any(|existing| existing.eq_ignore_ascii_case(sni)) {
+                out.push((*sni).to_string());
+            }
+        }
+    }
+    out
+}
 const WARP_API_HOST: &str = "api.cloudflareclient.com";
 const WARP_REG_API_VERSION: &str = "v0i1909051800";
 const WARP_API_VERSION: &str = "v0a4471";

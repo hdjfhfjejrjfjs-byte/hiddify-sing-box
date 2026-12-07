@@ -4,7 +4,9 @@ pub mod adapter;
 pub mod dialer;
 pub mod log;
 pub mod monitoring;
+pub mod secret;
 pub mod smart_pool;
+pub mod sunset;
 pub mod tls;
 
 #[cfg(test)]

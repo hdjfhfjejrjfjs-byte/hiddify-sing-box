@@ -848,12 +848,19 @@ impl BoxRouter {
                         } else {
                             Some(action.resolve.strategy)
                         };
-                        if let Ok(ips) = self
+                        match self
                             .dns_router
                             .lookup(cancel, &dom, ctx.clone(), strat)
                             .await
                         {
-                            ctx.destination_addresses = ips;
+                            Ok(ips) => {
+                                ctx.destination_addresses = ips;
+                            }
+                            Err(err) => {
+                                self.logger.warn(format!(
+                                    "resolve destination {dom}: {err}; routing it by its domain"
+                                ));
+                            }
                         }
                     }
                 }
