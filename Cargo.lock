@@ -1713,7 +1713,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2008,7 +2008,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3510,7 +3510,7 @@ dependencies = [
 [[package]]
 name = "mieru"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/mieru.git?branch=main#3bf035e97496cb4babac18036061bd1ab44ebbc9"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/mieru.git?branch=main#9e4d5c02feb41022198f794a5b11fc4aaadf1e65"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4474,7 +4474,7 @@ dependencies = [
  "once_cell",
  "socket2 0.6.5",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5178,7 +5178,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6215,7 +6215,7 @@ dependencies = [
 [[package]]
 name = "sing-quic"
 version = "0.8.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-quic.git?branch=dev#2ae983274b7bac6ac720db9c0945a37cfe8724db"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-quic.git?branch=dev#068c2b1189eadf3b19ef8dee58592e4f0a018335"
 dependencies = [
  "async-trait",
  "blake2",
@@ -6495,7 +6495,7 @@ dependencies = [
 [[package]]
 name = "sing-usbip"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-usbip.git?branch=main#d4978fac32fe6da85b8a80a05710a75ff3c3df93"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing-usbip.git?branch=main#2f6d64a6ccd11008cbdf552695d06c4ceb2e894b"
 dependencies = [
  "async-trait",
  "parking_lot",
@@ -7002,7 +7002,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8586,7 +8586,7 @@ dependencies = [
 [[package]]
 name = "vaydns"
 version = "0.2.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/vaydns.git?branch=multidns#dfc76c073fa2022030fda334966d6ab76ce5af1f"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/vaydns.git?branch=multidns#0aba7cb65b3c595b908e9abef18b28f3e0503f95"
 dependencies = [
  "async-trait",
  "bytes",
@@ -8983,7 +8983,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

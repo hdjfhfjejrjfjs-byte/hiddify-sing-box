@@ -568,9 +568,10 @@ pub async fn dial_xhttp_pooled(
     let (dl_resp_fut, _) = dl_sender
         .send_request(dl_req, true)
         .map_err(|e| io::Error::other(e.to_string()))?;
-    let dl_resp = dl_resp_fut
-        .await
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    let dl_resp = tokio::select! {
+        _ = cancel.cancelled() => return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
+        r = dl_resp_fut => r.map_err(|e| io::Error::other(e.to_string()))?,
+    };
     if !dl_resp.status().is_success() {
         return Err(io::Error::other(format!(
             "XHTTP downlink status {}",
