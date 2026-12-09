@@ -3,7 +3,7 @@
 pub mod transport;
 pub mod wire;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -84,6 +84,84 @@ impl DnsClient {
 
     pub fn clear_cache(&self) {
         self.cache.write().clear();
+    }
+
+    /// Removes only cached DNS entries whose normalized `qname` satisfies `predicate`.
+    pub fn invalidate_domains<F>(&self, mut predicate: F)
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.cache.write().retain(|k, _| !predicate(&k.qname));
+    }
+
+    /// Non-blocking zero-I/O read of currently cached A/AAAA IP answers for `raw_domain`.
+    pub fn peek_cached_ips(&self, raw_domain: &str) -> Vec<IpAddr> {
+        let qname = normalize_fqdn(raw_domain);
+        if qname.is_empty() {
+            return Vec::new();
+        }
+        let client_opts = self.options.read().clone();
+        if client_opts.disable_cache {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let cache = self.cache.read();
+        let mut out = Vec::new();
+        for (key, entry) in cache.iter() {
+            if key.qname != qname || (key.qtype != QTYPE_A && key.qtype != QTYPE_AAAA) {
+                continue;
+            }
+            let valid = client_opts.disable_expire
+                || now < entry.expires_at
+                || entry.optimistic_until.is_some_and(|u| now < u);
+            if !valid {
+                continue;
+            }
+            for ip in entry.message.answer_ips() {
+                let norm = unwrap_v4_mapped_dns(ip);
+                if !out.contains(&norm) {
+                    out.push(norm);
+                }
+            }
+        }
+        out
+    }
+
+    /// Exports up to `max_domains` cached `domain -> [ip, ...]` mappings for persistent disk caching.
+    pub fn export_domain_ips(&self, max_domains: usize) -> BTreeMap<String, Vec<String>> {
+        if max_domains == 0 {
+            return BTreeMap::new();
+        }
+        let client_opts = self.options.read().clone();
+        let now = Instant::now();
+        let cache = self.cache.read();
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (key, entry) in cache.iter() {
+            if key.qtype != QTYPE_A && key.qtype != QTYPE_AAAA {
+                continue;
+            }
+            let valid = client_opts.disable_expire
+                || now < entry.expires_at
+                || entry.optimistic_until.is_some_and(|u| now < u);
+            if !valid {
+                continue;
+            }
+            let ips = entry.message.answer_ips();
+            if ips.is_empty() {
+                continue;
+            }
+            if !out.contains_key(&key.qname) && out.len() >= max_domains {
+                continue;
+            }
+            let list = out.entry(key.qname.clone()).or_default();
+            for ip in ips {
+                let ip_str = unwrap_v4_mapped_dns(ip).to_string();
+                if !list.contains(&ip_str) {
+                    list.push(ip_str);
+                }
+            }
+        }
+        out
     }
 
     pub fn default_strategy(&self) -> DomainStrategy {
@@ -659,6 +737,46 @@ fn is_private_ip(ip: IpAddr) -> bool {
     }
 }
 
+const MAX_REVERSE_MAP_ENTRIES: usize = 4096;
+
+fn unwrap_v4_mapped_dns(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+#[derive(Default)]
+struct BoundedReverseMap {
+    map: HashMap<IpAddr, String>,
+    order: VecDeque<IpAddr>,
+}
+
+impl BoundedReverseMap {
+    fn insert(&mut self, raw_ip: IpAddr, domain: String) {
+        let ip = unwrap_v4_mapped_dns(raw_ip);
+        if !self.map.contains_key(&ip) {
+            while self.map.len() >= MAX_REVERSE_MAP_ENTRIES {
+                if let Some(evict) = self.order.pop_front() {
+                    self.map.remove(&evict);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(ip);
+        }
+        self.map.insert(ip, domain);
+    }
+
+    fn get(&self, raw_ip: IpAddr) -> Option<String> {
+        let ip = unwrap_v4_mapped_dns(raw_ip);
+        self.map.get(&ip).cloned()
+    }
+}
+
 struct DnsRouterState {
     rules: Vec<CompiledDnsRule>,
     final_server: String,
@@ -676,7 +794,7 @@ pub struct DnsRouter {
     registry: Arc<DnsTransportRegistry>,
     client: Arc<DnsClient>,
     state: RwLock<DnsRouterState>,
-    reverse_map: RwLock<HashMap<IpAddr, String>>,
+    reverse_map: RwLock<BoundedReverseMap>,
     clash_mode: RwLock<String>,
     rule_sets: RwLock<Option<RuleSetResolver>>,
     domain_block_checker: RwLock<Option<DomainBlockChecker>>,
@@ -708,7 +826,7 @@ impl DnsRouter {
                 final_server: options.final_server.clone(),
                 reverse_mapping: options.reverse_mapping,
             }),
-            reverse_map: RwLock::new(HashMap::new()),
+            reverse_map: RwLock::new(BoundedReverseMap::default()),
             clash_mode: RwLock::new(String::new()),
             rule_sets: RwLock::new(None),
             domain_block_checker: RwLock::new(None),
@@ -800,12 +918,66 @@ impl DnsRouter {
     }
 
     pub fn lookup_reverse_mapping(&self, ip: IpAddr) -> Option<String> {
+        let norm_ip = unwrap_v4_mapped_dns(ip);
         if let Some(pool) = self.registry.fakeip_pool() {
-            if let Some(dom) = pool.lookup_domain(ip) {
+            if let Some(dom) = pool.lookup_domain(norm_ip) {
                 return Some(dom);
             }
         }
-        self.reverse_map.read().get(&ip).cloned()
+        self.reverse_map.read().get(norm_ip)
+    }
+
+    /// Non-blocking zero-I/O read of currently cached A/AAAA IP answers for `domain`.
+    pub fn peek_cached_ips(&self, domain: &str) -> Vec<IpAddr> {
+        self.client.peek_cached_ips(domain)
+    }
+
+    /// Pre-warms `IP -> Domain` reverse mappings from persistent disk cache (`domain -> [ip, ...]`).
+    pub fn seed_domain_ip_mappings(&self, mappings: &BTreeMap<String, Vec<String>>) {
+        if mappings.is_empty() {
+            return;
+        }
+        let mut map = self.reverse_map.write();
+        for (raw_domain, raw_ips) in mappings {
+            let dom = normalize_fqdn(raw_domain);
+            if dom.is_empty() {
+                continue;
+            }
+            for raw_ip in raw_ips {
+                if let Ok(ip) = raw_ip.trim().parse::<IpAddr>() {
+                    map.insert(ip, dom.clone());
+                }
+            }
+        }
+    }
+
+    /// Exports active `Domain -> [IP, ...]` mappings from `DnsClient` cache + `reverse_map`.
+    pub fn export_domain_ip_cache(&self, max_domains: usize) -> BTreeMap<String, Vec<String>> {
+        let mut out = self.client.export_domain_ips(max_domains);
+        if out.len() < max_domains {
+            let rev = self.reverse_map.read();
+            for &ip in rev.order.iter().rev() {
+                if let Some(dom) = rev.map.get(&ip) {
+                    if !out.contains_key(dom) && out.len() >= max_domains {
+                        continue;
+                    }
+                    let list = out.entry(dom.clone()).or_default();
+                    let s = ip.to_string();
+                    if !list.contains(&s) {
+                        list.push(s);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Selectively invalidates only DNS cache entries matching `predicate`, preserving warm unrelated cache.
+    pub fn invalidate_domains<F>(&self, predicate: F)
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.client.invalidate_domains(predicate);
     }
 
     pub fn clear_cache(&self) {

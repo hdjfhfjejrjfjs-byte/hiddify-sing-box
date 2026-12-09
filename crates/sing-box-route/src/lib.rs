@@ -577,6 +577,9 @@ impl BoxRouter {
         let state = compiled.state;
         let connection_manager = ConnectionManager::new();
         let blocklist = DynamicBlocklist::from_options(options.blocklist.as_ref());
+        if let Some(ref bl_opts) = options.blocklist {
+            dns_router.seed_domain_ip_mappings(&bl_opts.seed_domain_ips);
+        }
         let trackers: Vec<Arc<dyn ConnectionTracker>> =
             vec![Arc::clone(&connection_manager) as Arc<dyn ConnectionTracker>];
 
@@ -703,8 +706,12 @@ impl BoxRouter {
             cancel.cancel();
         }
         let bl_opts = options.blocklist.clone().unwrap_or_default();
-        if self.blocklist.update(&bl_opts) {
-            self.dns_router.clear_cache();
+        self.dns_router
+            .seed_domain_ip_mappings(&bl_opts.seed_domain_ips);
+        let dns_inv = self.blocklist.update(&bl_opts);
+        if !dns_inv.is_empty() {
+            self.dns_router
+                .invalidate_domains(|qname| dns_inv.matches_qname(qname));
         }
         Ok(())
     }
@@ -714,13 +721,21 @@ impl BoxRouter {
         &self.blocklist
     }
 
+    /// Returns the attached DNS router.
+    pub fn dns_router(&self) -> &Arc<DnsRouter> {
+        &self.dns_router
+    }
+
     /// Atomically updates the global blocklist in-place without rebuilding routing rules or
-    /// tearing down rule-sets, clears DNS cache if domain entries changed, and immediately
-    /// closes active connections matching newly blocked targets.
+    /// tearing down rule-sets, selectively invalidates only affected DNS cache domains, seeds
+    /// warm `Domain <-> IP` mappings, and immediately closes newly blocked active connections.
     pub fn update_blocklist(&self, opts: &BlocklistOptions) -> BlocklistSnapshot {
-        let domains_changed = self.blocklist.update(opts);
-        if domains_changed {
-            self.dns_router.clear_cache();
+        self.dns_router
+            .seed_domain_ip_mappings(&opts.seed_domain_ips);
+        let dns_inv = self.blocklist.update(opts);
+        if !dns_inv.is_empty() {
+            self.dns_router
+                .invalidate_domains(|qname| dns_inv.matches_qname(qname));
         }
         let closed = self.close_connections_affected_by_reload(&[]);
         if closed > 0 {
@@ -1001,11 +1016,23 @@ impl BoxRouter {
         }
     }
 
-    async fn check_global_blocklist_async(
-        &self,
-        cancel: &CancelToken,
-        ctx: &mut InboundContext,
-    ) -> Option<RouteDecision> {
+    /// Zero-blocking hot-path global blocklist check:
+    /// 1. Synchronously matches exact/suffix domains, warm `seed_domain_ips`, runtime-learned
+    ///    blocked domains, and any already-known destination IPs (`0ms`).
+    /// 2. If IP/ASN/Org rules exist and destination is a domain without resolved addresses yet:
+    ///    - Peeks `DnsRouter`'s in-memory DNS cache (`0ms`, zero network I/O).
+    ///    - On cache hit: rejects immediately if blocked, or proceeds immediately if clean.
+    ///    - On cold cache miss: lets the connection proceed immediately (`0ms`, no DNS RTT stall)
+    ///      and spawns a deduplicated background DNS calibration task that learns the domain and
+    ///      severs any active connection if its resolved IPs match the blocklist.
+    fn check_global_blocklist_fast(&self, ctx: &mut InboundContext) -> Option<RouteDecision> {
+        if let Some(m) = self.blocklist.match_context(ctx) {
+            ctx.route_rule = format!("blocklist:{}", m.matched_value);
+            self.connection_manager
+                .record_blocked(ctx, "blocklist", &m.matched_value, m.drop);
+            return Some(RouteDecision::Reject { drop: m.drop });
+        }
+
         if self.blocklist.has_ip_rules()
             && !ctx.fake_ip
             && ctx.destination.is_domain()
@@ -1013,22 +1040,72 @@ impl BoxRouter {
         {
             let dom = ctx.effective_domain().to_string();
             if !dom.is_empty() {
-                if let Ok(ips) = self
-                    .dns_router
-                    .lookup(cancel, &dom, ctx.clone(), None)
-                    .await
-                {
-                    ctx.destination_addresses = ips;
+                let cached_ips = self.dns_router.peek_cached_ips(&dom);
+                if !cached_ips.is_empty() {
+                    if let Some(m) = self.blocklist.match_cached_ips_for_domain(&dom, &cached_ips) {
+                        ctx.destination_addresses = cached_ips;
+                        ctx.route_rule = format!("blocklist:{}", m.matched_value);
+                        self.connection_manager
+                            .record_blocked(ctx, "blocklist", &m.matched_value, m.drop);
+                        return Some(RouteDecision::Reject { drop: m.drop });
+                    }
+                } else {
+                    self.spawn_bg_domain_calibration(&dom, ctx);
                 }
             }
         }
-        if let Some(m) = self.blocklist.match_context(ctx) {
-            ctx.route_rule = format!("blocklist:{}", m.matched_value);
-            self.connection_manager
-                .record_blocked(ctx, "blocklist", &m.matched_value, m.drop);
-            return Some(RouteDecision::Reject { drop: m.drop });
-        }
         None
+    }
+
+    fn spawn_bg_domain_calibration(&self, dom: &str, sample_ctx: &InboundContext) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let Some(norm_dom) = self.blocklist.try_begin_bg_calibration(dom) else {
+            return;
+        };
+        let dns_router = Arc::clone(&self.dns_router);
+        let blocklist = Arc::clone(&self.blocklist);
+        let conn_mgr = Arc::clone(&self.connection_manager);
+        let cancel = self.bg_cancel.clone();
+        let mut ctx_snap = sample_ctx.clone();
+        let logger = self.logger.clone();
+
+        tokio::spawn(async move {
+            let res = dns_router
+                .lookup(&cancel, &norm_dom, ctx_snap.clone(), None)
+                .await;
+            match res {
+                Ok(ips) if !ips.is_empty() => {
+                    if let Some(m) = blocklist.match_cached_ips_for_domain(&norm_dom, &ips) {
+                        blocklist.finish_bg_calibration(&norm_dom, false);
+                        ctx_snap.destination_addresses = ips;
+                        ctx_snap.route_rule = format!("blocklist:{}", m.matched_value);
+                        conn_mgr.record_blocked(
+                            &ctx_snap,
+                            "blocklist-async",
+                            &m.matched_value,
+                            m.drop,
+                        );
+                        let closed = conn_mgr.close_matching_connections(|c, _| {
+                            sing_box_dns::normalize_fqdn(c.effective_domain()) == norm_dom
+                                || blocklist.is_context_blocked(c)
+                        });
+                        if closed > 0 {
+                            logger.info(format!(
+                                "async blocklist calibration matched {norm_dom} -> {}; severed {closed} active connection(s)",
+                                m.matched_value
+                            ));
+                        }
+                    } else {
+                        blocklist.finish_bg_calibration(&norm_dom, true);
+                    }
+                }
+                _ => {
+                    blocklist.finish_bg_calibration(&norm_dom, false);
+                }
+            }
+        });
     }
 
     async fn evaluate_rules_for_stream(
@@ -1108,7 +1185,7 @@ impl BoxRouter {
                 RULE_ACTION_BYPASS | RULE_ACTION_REJECT | RULE_ACTION_ROUTE => {
                     if !blocklist_checked {
                         blocklist_checked = true;
-                        if let Some(dec) = self.check_global_blocklist_async(cancel, ctx).await {
+                        if let Some(dec) = self.check_global_blocklist_fast(ctx) {
                             return Ok((stream, dec));
                         }
                     }
@@ -1143,7 +1220,7 @@ impl BoxRouter {
         }
 
         if !blocklist_checked {
-            if let Some(dec) = self.check_global_blocklist_async(cancel, ctx).await {
+            if let Some(dec) = self.check_global_blocklist_fast(ctx) {
                 return Ok((stream, dec));
             }
         }
@@ -1463,7 +1540,7 @@ impl Router for BoxRouter {
                 RULE_ACTION_BYPASS | RULE_ACTION_REJECT | RULE_ACTION_ROUTE => {
                     if !blocklist_checked {
                         blocklist_checked = true;
-                        if let Some(dec) = self.check_global_blocklist_async(&cancel, &mut ctx).await {
+                        if let Some(dec) = self.check_global_blocklist_fast(&mut ctx) {
                             decision = Some(dec);
                             break;
                         }
@@ -1502,7 +1579,7 @@ impl Router for BoxRouter {
         }
 
         if decision.is_none() && !blocklist_checked {
-            if let Some(dec) = self.check_global_blocklist_async(&cancel, &mut ctx).await {
+            if let Some(dec) = self.check_global_blocklist_fast(&mut ctx) {
                 decision = Some(dec);
             }
         }
@@ -2461,6 +2538,7 @@ mod tests {
                     value: "1.2.3.4".into(),
                     enabled: true,
                     note: String::new(),
+                    prefixes: Vec::new(),
                 },
                 BlocklistEntryOptions {
                     id: "ip2".into(),
@@ -2468,8 +2546,10 @@ mod tests {
                     value: "9.9.9.9".into(),
                     enabled: true,
                     note: "newly blocked".into(),
+                    prefixes: Vec::new(),
                 },
             ],
+            ..Default::default()
         });
         assert_eq!(snap_after.reject_mode, "drop");
         assert_eq!(
@@ -2489,5 +2569,167 @@ mod tests {
             Arc::ptr_eq(&rs_before, &rs_after),
             "unchanged ManagedRuleSet must be reused across hot_reload without wiping data"
         );
+    }
+
+    #[tokio::test]
+    async fn test_blocklist_zero_blocking_cache_asn_prefixes_exempt_ips_and_async_sever() {
+        use sing_box_dns::{DnsMessage, QTYPE_A, RCODE_REFUSED};
+        use sing_box_option::route::{BlocklistEntryOptions, BlocklistOptions};
+
+        let log_fac = ObservableLogFactory::new_in_memory(LogLevel::Warn);
+        let dns_opts: DNSOptions = serde_json::from_str(
+            r#"{
+                "servers": [
+                    {
+                        "type": "hosts",
+                        "tag": "hosts-db",
+                        "predefined": {
+                            "corp-ads.example": ["198.51.100.42"],
+                            "proxy-node.example": ["198.51.100.1"],
+                            "clean-fast.example": ["203.0.113.7"]
+                        }
+                    }
+                ],
+                "final": "hosts-db",
+                "reverse_mapping": true
+            }"#,
+        )
+        .unwrap();
+        let dns_router =
+            DnsRouter::from_options(&dns_opts, None, None, log_fac.logger("dns")).unwrap();
+
+        let ob_reg = Arc::new(SimpleOutboundRegistry::new());
+        let direct: Arc<dyn Outbound> = MockOutbound::new("direct", false);
+        ob_reg.register(Arc::clone(&direct));
+
+        let mut seed_map = std::collections::BTreeMap::new();
+        seed_map.insert("seeded-bad.example".into(), vec!["198.51.100.88".into()]);
+
+        let route_opts = RouteOptions {
+            blocklist: Some(BlocklistOptions {
+                reject_mode: "default".into(),
+                exempt_ips: vec!["198.51.100.1/32".into()],
+                seed_domain_ips: seed_map,
+                entries: vec![
+                    BlocklistEntryOptions {
+                        id: "asn-corp".into(),
+                        kind: "asn".into(),
+                        value: "AS64500".into(),
+                        enabled: true,
+                        note: "Example Corp".into(),
+                        prefixes: vec!["198.51.100.0/24".into()],
+                    },
+                    BlocklistEntryOptions {
+                        id: "dom-seed".into(),
+                        kind: "domain".into(),
+                        value: "blocked-raw.example".into(),
+                        enabled: true,
+                        note: String::new(),
+                        prefixes: Vec::new(),
+                    },
+                ],
+            }),
+            final_outbound: "direct".into(),
+            ..Default::default()
+        };
+
+        let router = BoxRouter::from_options(
+            &route_opts,
+            ob_reg,
+            None,
+            Arc::clone(&dns_router),
+            None,
+            log_fac.logger("route"),
+        )
+        .unwrap();
+
+        // 1. Exempted proxy IP (198.51.100.1) inside blocked ASN prefix (198.51.100.0/24) is NOT blocked!
+        let pm_exempt = router.pre_match(
+            &InboundContext {
+                network: "tcp".into(),
+                destination: Socksaddr::parse("198.51.100.1:443"),
+                ..Default::default()
+            },
+            &[],
+        );
+        assert_eq!(pm_exempt.action, PreMatchAction::Flow);
+
+        // 2. Non-exempt IP (198.51.100.25) inside blocked ASN prefix IS blocked & increments AS64500 hits!
+        let pm_asn_ip = router.pre_match(
+            &InboundContext {
+                network: "tcp".into(),
+                destination: Socksaddr::parse("198.51.100.25:443"),
+                ..Default::default()
+            },
+            &[],
+        );
+        assert_eq!(pm_asn_ip.action, PreMatchAction::Reject);
+        let snap1 = router.blocklist().snapshot();
+        assert_eq!(
+            snap1.entries.iter().find(|e| e.id == "asn-corp").unwrap().hits,
+            1
+        );
+
+        // 3. Warm `seed_domain_ips`: both DNS queries to `seeded-bad.example` AND raw-IP reverse lookup work at T=0ms!
+        assert_eq!(
+            dns_router
+                .lookup_reverse_mapping("198.51.100.88".parse().unwrap())
+                .as_deref(),
+            Some("seeded-bad.example")
+        );
+        let cancel = CancelToken::new();
+        let q_seed = DnsMessage::new_query("seeded-bad.example", QTYPE_A);
+        let resp_seed = dns_router
+            .exchange(&cancel, &q_seed, InboundContext::default())
+            .await
+            .unwrap();
+        assert_eq!(resp_seed.rcode, RCODE_REFUSED);
+
+        // 4. Cold uncached domain (`corp-ads.example` -> `198.51.100.42`):
+        //    First connection proceeds immediately (`0ms`), while background calibration resolves it,
+        //    learns `corp-ads.example`, severs the active tracked connection, and blocks subsequent attempts in `0ms`!
+        let (s_cold, _peer_cold) = tokio::io::duplex(64);
+        let mut cold_ctx = InboundContext {
+            network: "tcp".into(),
+            destination: Socksaddr::parse("corp-ads.example:443"),
+            ..Default::default()
+        };
+        let mut tracked = router.connection_manager().routed_stream(
+            Box::new(s_cold),
+            &cold_ctx,
+            direct.as_ref(),
+        );
+        let first_dec = router.check_global_blocklist_fast(&mut cold_ctx);
+        assert!(
+            first_dec.is_none(),
+            "cold domain must not block the connection hot path on synchronous DNS"
+        );
+
+        // Wait briefly for background calibration task to finish against in-memory hosts DNS
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let mut buf = [0u8; 8];
+        let sever_err = tracked.read(&mut buf).await.unwrap_err();
+        assert_eq!(sever_err.kind(), io::ErrorKind::ConnectionAborted);
+
+        // Subsequent connection & DNS query to `corp-ads.example` are now blocked synchronously in 0ms!
+        let mut second_ctx = InboundContext {
+            network: "tcp".into(),
+            destination: Socksaddr::parse("corp-ads.example:443"),
+            ..Default::default()
+        };
+        assert!(matches!(
+            router.check_global_blocklist_fast(&mut second_ctx),
+            Some(RouteDecision::Reject { .. })
+        ));
+        let resp_learned = dns_router
+            .exchange(
+                &cancel,
+                &DnsMessage::new_query("corp-ads.example", QTYPE_A),
+                InboundContext::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_learned.rcode, RCODE_REFUSED);
     }
 }

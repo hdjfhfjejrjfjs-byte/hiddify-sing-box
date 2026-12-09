@@ -700,12 +700,14 @@ async fn get_rules() -> Json<Value> {
 
 fn build_blocklist_payload(state: &ClashApiState) -> Value {
     let snap = state.router.blocklist().snapshot();
+    let domain_ip_cache = state.router.dns_router().export_domain_ip_cache(256);
     json!({
         "rejectMode": snap.reject_mode,
         "totalHits": snap.total_hits,
         "entries": snap.entries,
         "blockedTotal": state.conn_mgr.total_blocked(),
         "recentBlocked": state.conn_mgr.blocked_snapshots(),
+        "domainIpCache": domain_ip_cache,
     })
 }
 

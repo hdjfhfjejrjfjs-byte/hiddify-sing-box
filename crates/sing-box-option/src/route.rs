@@ -733,7 +733,7 @@ fn default_blocklist_entry_enabled() -> bool {
 pub struct BlocklistEntryOptions {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
-    /// `"ip"`, `"cidr"`, `"domain"`, or `"domain_suffix"`.
+    /// `"ip"`, `"cidr"`, `"domain"`, `"domain_suffix"`, `"asn"`, or `"org"`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -742,6 +742,11 @@ pub struct BlocklistEntryOptions {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Optional expanded IP/CIDR prefixes associated with this entry (e.g., BGP prefixes for
+    /// `"asn"` / `"org"`, or cached resolved IPs for `"domain"`). Any hit on these prefixes
+    /// increments this entry's hit counter directly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefixes: Vec<String>,
 }
 
 impl Default for BlocklistEntryOptions {
@@ -752,6 +757,7 @@ impl Default for BlocklistEntryOptions {
             value: String::new(),
             enabled: true,
             note: String::new(),
+            prefixes: Vec::new(),
         }
     }
 }
@@ -763,6 +769,14 @@ pub struct BlocklistOptions {
     pub reject_mode: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<BlocklistEntryOptions>,
+    /// Protected IP/CIDR targets (active proxy nodes & configured DNS servers) exempted from
+    /// IP/CIDR/ASN/Org block rules at highest priority so users never lock out their own tunnel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exempt_ips: Vec<String>,
+    /// Warm `domain -> [ip, ...]` mappings seeded from persistent disk cache on cold start / update
+    /// so `Domain <-> IP` matching works at `T = 0ms` without waiting on remote DNS.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub seed_domain_ips: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

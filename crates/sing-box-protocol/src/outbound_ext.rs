@@ -1620,6 +1620,11 @@ impl DnsttOutbound {
                 cfg.keep_alive = dur;
             }
         }
+        if let Some(ref d) = opts.session_check_interval {
+            if let Some(dur) = d.as_duration() {
+                cfg.session_check_interval = dur;
+            }
+        }
 
         Ok(Arc::new(Self {
             tag,
