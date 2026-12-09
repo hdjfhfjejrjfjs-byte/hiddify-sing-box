@@ -36,3 +36,13 @@ AGENTS.md
 
 # Standardized OS & build hygiene
 ._*
+.env
+.env.*
+/.omc/
+*.orig
+*.rej
+*.tmp
+*.dylib
+*.dll
+*.so
+*.a

@@ -123,3 +123,62 @@ opt-level = 3
 lto = "thin"
 codegen-units = 16
 panic = "abort"
+
+[patch."https://github.com/hdjfhfjejrjfjs-byte/sing.git"]
+sing = { path = "replace/sing/crates/sing" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git"]
+sing-tun = { path = "replace/sing-tun/crates/sing-tun" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/sing-openvpn.git"]
+sing-openvpn = { path = "replace/sing-openvpn" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/sing-vmess.git"]
+sing-vmess = { path = "replace/sing-vmess" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/wireguard-go.git"]
+wireguard-rs = { path = "replace/wireguard-go" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/amneziawg-go.git"]
+amneziawg-rs = { path = "replace/amneziawg-go" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/soar.git"]
+soar = { path = "replace/soar" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/MasterDnsVPN.git"]
+masterdnsvpn = { path = "replace/MasterDnsVPN" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/sing-mux.git"]
+sing-mux = { path = "replace/sing-mux" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/sing-shadowsocks.git"]
+sing-shadowsocks = { path = "replace/sing-shadowsocks" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/sing-quic.git"]
+sing-quic = { path = "replace/sing-quic" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/sing-anytls.git"]
+sing-anytls = { path = "replace/sing-anytls" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/sing-shadowtls.git"]
+sing-shadowtls = { path = "replace/sing-shadowtls" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/sing-snell.git"]
+sing-snell = { path = "replace/sing-snell" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/sing-cloudflared.git"]
+sing-cloudflared = { path = "replace/sing-cloudflared" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/sing-openconnect.git"]
+sing-openconnect = { path = "replace/sing-openconnect" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/mirage.git"]
+mirage = { path = "replace/mirage" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/connect-ip-go.git"]
+connect-ip = { path = "replace/connect-ip-go" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/dnscrypt.git"]
+dnscrypt = { path = "replace/dnscrypt" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/sing-trusttunnel.git"]
+sing-trusttunnel = { path = "replace/sing-trusttunnel" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/GooseRelayVPN.git"]
+goose-relay = { path = "replace/GooseRelayVPN" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/vaydns.git"]
+vaydns = { path = "replace/vaydns" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/hmrd_multi_resolver_dns.git"]
+hmrd-multi-resolver-dns = { path = "replace/hmrd_multi_resolver_dns" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/sing-usbip.git"]
+sing-usbip = { path = "replace/sing-usbip" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/mieru.git"]
+mieru = { path = "replace/mieru" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/bine.git"]
+bine = { path = "replace/bine" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/headless-client.git"]
+headless-client = { path = "replace/headless-client" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/tailscale.git"]
+tailscale = { path = "replace/tailscale" }
+[patch."https://github.com/hdjfhfjejrjfjs-byte/psiphon-tunnel-core.git"]
+psiphon-tunnel-core = { path = "replace/psiphon-tunnel-core" }
