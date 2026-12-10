@@ -103,7 +103,7 @@ pub fn build_rustls_quic_client(
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let insecure = tls_opts.is_some_and(|t| t.insecure);
     let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    sing::populate_rustls_root_store(&mut roots).map_err(|e| e.to_string())?;
 
     if let Some(t) = tls_opts {
         let mut pem_buf = Vec::new();

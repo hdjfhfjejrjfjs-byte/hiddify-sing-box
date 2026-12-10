@@ -22,10 +22,12 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use sha2::{Sha256, Sha512};
 use sing::{
-    AsyncStream, AsyncTlsStream, BoxStream, BoxTlsStream, CancelToken, Dialer, PacketBuf,
-    Socksaddr, TlsClientConnector, TlsClientOptions, TlsConnectionState, TlsServerAcceptor,
-    TlsServerOptions, TlsVersion, UtlsFingerprint, copy_bidirectional_relay,
+    AsyncStream, AsyncTlsStream, BoxStream, BoxTlsStream, CancelToken, CertificateStoreKind,
+    Dialer, PacketBuf, Socksaddr, TlsClientConnector, TlsClientOptions, TlsConnectionState,
+    TlsServerAcceptor, TlsServerOptions, TlsVersion, UtlsFingerprint,
+    configure_global_certificate_store, copy_bidirectional_relay,
 };
+use sing_box_option::CertificateOptions;
 use sing_box_option::tls::{InboundTLSOptions, OutboundTLSOptions, TLSTricksOptions};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -62,6 +64,46 @@ fn load_pem_list(inline: &[String], path: &str) -> io::Result<Vec<u8>> {
         out.extend_from_slice(&file_bytes);
     }
     Ok(out)
+}
+
+pub fn apply_certificate_options(opts: Option<&CertificateOptions>) -> Result<(), String> {
+    let Some(cert_opts) = opts else {
+        configure_global_certificate_store(CertificateStoreKind::System, Vec::new());
+        return Ok(());
+    };
+    let kind = CertificateStoreKind::parse(&cert_opts.store);
+    let mut extra_pems = Vec::new();
+    let inline_pem = load_pem_list(&cert_opts.certificate, "")
+        .map_err(|e| format!("load certificate.certificate: {e}"))?;
+    if !inline_pem.is_empty() {
+        extra_pems.push(inline_pem);
+    }
+    for path in cert_opts.certificate_path.iter() {
+        if !path.is_empty() {
+            let bytes = fs::read(path)
+                .map_err(|e| format!("read certificate.certificate_path ({path}): {e}"))?;
+            if !bytes.is_empty() {
+                extra_pems.push(bytes);
+            }
+        }
+    }
+    for dir in cert_opts.certificate_directory_path.iter() {
+        if !dir.is_empty() {
+            let entries = fs::read_dir(dir)
+                .map_err(|e| format!("read certificate.certificate_directory_path ({dir}): {e}"))?;
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                    if let Ok(bytes) = fs::read(entry.path()) {
+                        if !bytes.is_empty() {
+                            extra_pems.push(bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    configure_global_certificate_store(kind, extra_pems);
+    Ok(())
 }
 
 fn decode_sha256_pin(s: &str) -> Result<[u8; 32], String> {

@@ -778,7 +778,7 @@ impl AsyncStream for TlsBoxAdapter {}
 fn build_rustls_for_quic(server_name: &str, insecure: bool, alpn: &[u8]) -> io::Result<quinn::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    sing::populate_rustls_root_store(&mut roots)?;
     let tls_cfg = if insecure {
         #[derive(Debug)]
         struct InsecureQuicVerifier;

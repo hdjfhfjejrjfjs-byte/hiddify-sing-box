@@ -824,7 +824,7 @@ impl Inbound for NaiveInbound {
 fn build_naive_h3_client_cfg(insecure: bool) -> io::Result<quinn::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    sing::populate_rustls_root_store(&mut roots)?;
     let cfg = if insecure {
         #[derive(Debug)]
         struct InsecureV;

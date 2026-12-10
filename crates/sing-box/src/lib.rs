@@ -395,6 +395,7 @@ impl Box {
         // Enforce `box.go` graceful `hinvalid` check: fail only when there is at least one real
         // proxy outbound/endpoint AND every single real proxy outbound/endpoint is `hinvalid`.
         Self::validate_not_all_hinvalid(&options)?;
+        sing_box_common::tls::apply_certificate_options(options.certificate.as_ref())?;
 
         let log_factory = ObservableLogFactory::from_options(options.log.as_ref())
             .map_err(|e| format!("init logger: {e}"))?;
@@ -935,6 +936,7 @@ impl Box {
 
         let current = self.running_options.read().clone();
         let plan = plan_hot_reload(&current, &new_options)?;
+        sing_box_common::tls::apply_certificate_options(new_options.certificate.as_ref())?;
 
         // 1. Apply dynamic log level update immediately
         if plan.result.log_level {

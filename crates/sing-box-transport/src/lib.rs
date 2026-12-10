@@ -516,7 +516,7 @@ impl QuicServerHandler<()> for QuicHandlerBridge {
 fn build_quic_client_rustls(insecure: bool) -> Result<rustls::ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    sing::populate_rustls_root_store(&mut roots).map_err(|e| e.to_string())?;
     if insecure {
         #[derive(Debug)]
         struct InsecureVerifier;
