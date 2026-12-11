@@ -232,6 +232,11 @@ impl InterfaceUpdateListener for PlatformHooksBridge {
     ) {
         if interface_name.is_empty() && interface_index < 0 {
             *self.default_iface.write() = None;
+        } else if interface_name.starts_with("utun")
+            || interface_name.starts_with("tun")
+            || interface_name.starts_with("ppp")
+        {
+            return;
         } else {
             *self.default_iface.write() = Some(DefaultInterfaceInfo {
                 name: interface_name.to_string(),

@@ -42,7 +42,7 @@ use sing_quic::{QuicPacketSocket, quinn_client_config};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::wire::{
-    DnsMessage, QTYPE_A, QTYPE_AAAA, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL,
+    DnsMessage, QTYPE_A, QTYPE_AAAA, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL,
     build_fixed_response, build_rcode_response, normalize_fqdn, set_wire_txid,
 };
 
@@ -1191,16 +1191,15 @@ impl DnsTransport for HostsDnsTransport {
         let Some(q) = query.questions.first() else {
             return Ok(build_rcode_response(&query, RCODE_NXDOMAIN).encode());
         };
-        if q.qtype == QTYPE_A || q.qtype == QTYPE_AAAA {
-            let domain = normalize_fqdn(&q.name);
-            if let Some(ips) = self.entries.get(&domain) {
-                return Ok(build_fixed_response(&query, ips, DEFAULT_DNS_TTL).encode());
-            }
-            let sslip = resolve_sslip_io(&domain);
-            if !sslip.is_empty() {
-                return Ok(build_fixed_response(&query, &sslip, DEFAULT_DNS_TTL).encode());
-            }
+        let domain = normalize_fqdn(&q.name);
+        if let Some(ips) = self.entries.get(&domain) {
+            return Ok(build_fixed_response(&query, ips, DEFAULT_DNS_TTL).encode());
         }
+        let sslip = resolve_sslip_io(&domain);
+        if !sslip.is_empty() {
+            return Ok(build_fixed_response(&query, &sslip, DEFAULT_DNS_TTL).encode());
+        }
+
         Ok(build_rcode_response(&query, RCODE_NXDOMAIN).encode())
     }
 }
@@ -1384,6 +1383,10 @@ impl DnsTransport for LocalDnsTransport {
                     }
                 }
             }
+        }
+
+        if q.qtype != QTYPE_A && q.qtype != QTYPE_AAAA {
+            return Ok(build_rcode_response(&query, RCODE_NOERROR).encode());
         }
 
         Ok(build_rcode_response(&query, RCODE_NXDOMAIN).encode())

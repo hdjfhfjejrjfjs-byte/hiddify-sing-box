@@ -41,7 +41,7 @@ pub use wire::{
     generate_remote_profile_import_link, parse_remote_profile_import_link,
 };
 
-pub const DEFAULT_APPLE_NE_MEMORY_LIMIT: i64 = 50 * 1024 * 1024;
+pub const DEFAULT_APPLE_NE_MEMORY_LIMIT: i64 = 42 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SetupOptions {

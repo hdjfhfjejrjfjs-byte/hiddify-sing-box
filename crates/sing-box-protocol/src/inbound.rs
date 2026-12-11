@@ -959,6 +959,7 @@ pub struct HttpMixedInbound {
     tls: Option<Arc<dyn TlsServerAcceptor>>,
     ctx: ProtocolContext,
     cancel: Mutex<CancelToken>,
+    applied_system_proxy: Mutex<Option<(String, u16)>>,
 }
 
 impl HttpMixedInbound {
@@ -982,6 +983,7 @@ impl HttpMixedInbound {
             tls,
             ctx,
             cancel: Mutex::new(CancelToken::new()),
+            applied_system_proxy: Mutex::new(None),
         }))
     }
 }
@@ -995,6 +997,19 @@ impl Lifecycle for HttpMixedInbound {
         let tok = CancelToken::new();
         *self.cancel.lock() = tok.clone();
         let listener = bind_tcp_listener(&self.opts.listen).await?;
+        if self.opts.set_system_proxy {
+            if let Ok(local_sa) = listener.local_addr() {
+                let host = match local_sa.ip() {
+                    IpAddr::V4(v4) if v4.is_unspecified() => "127.0.0.1".to_string(),
+                    IpAddr::V6(v6) if v6.is_unspecified() => "127.0.0.1".to_string(),
+                    ip => ip.to_string(),
+                };
+                let port = local_sa.port();
+                if set_os_system_proxy_safe(&host, port, self.is_mixed).is_ok() {
+                    *self.applied_system_proxy.lock() = Some((host, port));
+                }
+            }
+        }
         let is_mixed = self.is_mixed;
         let in_type = if is_mixed { TYPE_MIXED } else { TYPE_HTTP };
         let tag = self.tag.clone();
@@ -1066,7 +1081,160 @@ impl Lifecycle for HttpMixedInbound {
 
     async fn close(&self) -> io::Result<()> {
         self.cancel.lock().cancel();
+        if let Some((host, port)) = self.applied_system_proxy.lock().take() {
+            clear_os_system_proxy_safe(&host, port);
+        }
         Ok(())
+    }
+}
+
+fn set_os_system_proxy_safe(host: &str, port: u16, support_socks: bool) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        let out = Command::new("networksetup")
+            .arg("-listallnetworkservices")
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other("networksetup -listallnetworkservices failed"));
+        }
+        let port_s = port.to_string();
+        let kinds: &[&str] = if support_socks {
+            &["webproxy", "securewebproxy", "socksfirewallproxy"]
+        } else {
+            &["webproxy", "securewebproxy"]
+        };
+        for (idx, line) in String::from_utf8_lossy(&out.stdout).lines().enumerate() {
+            let svc = line.trim();
+            if idx == 0 || svc.is_empty() || svc.starts_with('*') {
+                continue;
+            }
+            for &kind in kinds {
+                let _ = Command::new("networksetup")
+                    .args([&format!("-set{kind}"), svc, host, &port_s])
+                    .status();
+                let _ = Command::new("networksetup")
+                    .args([&format!("-set{kind}state"), svc, "on"])
+                    .status();
+            }
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Command;
+        let port_s = port.to_string();
+        let _ = Command::new("gsettings")
+            .args(["set", "org.gnome.system.proxy.http", "enabled", "true"])
+            .status();
+        let kinds: &[&str] = if support_socks {
+            &["ftp", "http", "https", "socks"]
+        } else {
+            &["http", "https"]
+        };
+        for &k in kinds {
+            let schema = format!("org.gnome.system.proxy.{k}");
+            let _ = Command::new("gsettings")
+                .args(["set", &schema, "host", host])
+                .status();
+            let _ = Command::new("gsettings")
+                .args(["set", &schema, "port", &port_s])
+                .status();
+        }
+        let _ = Command::new("gsettings")
+            .args(["set", "org.gnome.system.proxy", "mode", "manual"])
+            .status();
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::process::Command;
+        let _ = support_socks;
+        let hp = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        let _ = Command::new("reg")
+            .args(["add", key, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &hp, "/f"])
+            .status();
+        let _ = Command::new("reg")
+            .args(["add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"])
+            .status();
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (host, port, support_socks);
+        Ok(())
+    }
+}
+
+fn clear_os_system_proxy_safe(host: &str, port: u16) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        let Ok(out) = Command::new("networksetup")
+            .arg("-listallnetworkservices")
+            .output()
+        else {
+            return;
+        };
+        let port_s = port.to_string();
+        for (idx, line) in String::from_utf8_lossy(&out.stdout).lines().enumerate() {
+            let svc = line.trim();
+            if idx == 0 || svc.is_empty() || svc.starts_with('*') {
+                continue;
+            }
+            for kind in ["webproxy", "securewebproxy", "socksfirewallproxy"] {
+                if let Ok(info) = Command::new("networksetup")
+                    .args([&format!("-get{kind}"), svc])
+                    .output()
+                {
+                    let text = String::from_utf8_lossy(&info.stdout);
+                    let mut enabled = false;
+                    let mut same_host = false;
+                    let mut same_port = false;
+                    for l in text.lines() {
+                        if let Some((k, v)) = l.split_once(':') {
+                            match k.trim() {
+                                "Enabled" => enabled = v.trim() == "Yes",
+                                "Server" => same_host = v.trim() == host,
+                                "Port" => same_port = v.trim() == port_s,
+                                _ => {}
+                            }
+                        }
+                    }
+                    if enabled && same_host && same_port {
+                        let _ = Command::new("networksetup")
+                            .args([&format!("-set{kind}state"), svc, "off"])
+                            .status();
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Command;
+        let _ = (host, port);
+        let _ = Command::new("gsettings")
+            .args(["set", "org.gnome.system.proxy", "mode", "none"])
+            .status();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::process::Command;
+        let _ = (host, port);
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        let _ = Command::new("reg")
+            .args(["add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"])
+            .status();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (host, port);
     }
 }
 
