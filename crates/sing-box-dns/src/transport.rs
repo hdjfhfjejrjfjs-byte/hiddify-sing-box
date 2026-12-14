@@ -474,7 +474,11 @@ impl TlsDnsTransport {
         } else {
             opts.remote.server_port
         };
-        let dest = Socksaddr::parse(&format!("{}:{port}", opts.remote.server));
+        let dest = if opts.remote.server.contains(':') && !opts.remote.server.starts_with('[') {
+            Socksaddr::parse(&format!("[{}]:{port}", opts.remote.server))
+        } else {
+            Socksaddr::parse(&format!("{}:{port}", opts.remote.server))
+        };
         let deps = if opts.remote.dialer.detour.is_empty() {
             Vec::new()
         } else {
@@ -547,7 +551,11 @@ impl HttpsDnsTransport {
         } else {
             opts.remote_tls.remote.server_port
         };
-        let dest = Socksaddr::parse(&format!("{server}:{port}"));
+        let dest = if server.contains(':') && !server.starts_with('[') {
+            Socksaddr::parse(&format!("[{server}]:{port}"))
+        } else {
+            Socksaddr::parse(&format!("{server}:{port}"))
+        };
         let deps = if opts.remote_tls.remote.dialer.detour.is_empty() {
             Vec::new()
         } else {
@@ -856,7 +864,11 @@ impl QuicDnsTransport {
         } else {
             opts.remote.server_port
         };
-        let dest = Socksaddr::parse(&format!("{server}:{port}"));
+        let dest = if server.contains(':') && !server.starts_with('[') {
+            Socksaddr::parse(&format!("[{server}]:{port}"))
+        } else {
+            Socksaddr::parse(&format!("{server}:{port}"))
+        };
         let sni = opts
             .tls
             .as_ref()
@@ -976,7 +988,11 @@ impl Http3DnsTransport {
         } else {
             opts.remote_tls.remote.server_port
         };
-        let dest = Socksaddr::parse(&format!("{server}:{port}"));
+        let dest = if server.contains(':') && !server.starts_with('[') {
+            Socksaddr::parse(&format!("[{server}]:{port}"))
+        } else {
+            Socksaddr::parse(&format!("{server}:{port}"))
+        };
         let sni = opts
             .remote_tls
             .tls
@@ -1533,7 +1549,7 @@ impl GroupDnsTransport {
                 .unwrap_or(DEFAULT_GROUP_ERROR_TTL),
             win_ttl: opts.win_ttl.as_duration().unwrap_or(DEFAULT_GROUP_WIN_TTL),
             member_timeout: opts.member_timeout.as_duration().unwrap_or(match mode {
-                GroupMode::Sequential => Duration::from_secs(2),
+                GroupMode::Sequential => Duration::from_secs(4),
                 _ => Duration::from_secs(5),
             }),
             state: Mutex::new(GroupModeState {
