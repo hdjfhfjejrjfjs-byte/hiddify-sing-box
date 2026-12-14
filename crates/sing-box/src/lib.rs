@@ -541,8 +541,19 @@ impl Box {
             registry.hold_lazy_endpoint(&route_opts.final_outbound);
         }
 
-        // Restore persisted Clash mode & SelectorOutbound choices from `CacheFile`
+        // Restore persisted Clash mode, SelectorOutbound choices, and optional DNS cache from `CacheFile`
         if let Some(ref cf) = cache_file {
+            if cf.store_dns_enabled() {
+                let rows = cf.load_all_dns_cache();
+                let restored = dns_router.client().import_persisted_entries(&rows);
+                if restored > 0 {
+                    log_factory
+                        .logger("dns")
+                        .info(format!("restored {restored} persisted DNS cache entries"));
+                }
+            } else {
+                let _ = cf.clear_dns_cache();
+            }
             if let Some(saved_mode) = cf.load_mode() {
                 if !saved_mode.is_empty() {
                     router.set_clash_mode(saved_mode);
@@ -802,6 +813,33 @@ impl Box {
         }
 
         self.sync_monitoring_group_members();
+
+        // Periodically flush dirty DNS cache entries to `CacheFile` when `store_dns` is enabled.
+        if let Some(ref cf) = self.cache_file {
+            let cf_clone = Arc::clone(cf);
+            let dns_client = Arc::clone(self.dns_router.client());
+            let cancel = self.cancel.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                tick.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tick.tick() => {
+                            if cf_clone.store_dns_enabled() && dns_client.take_dirty() {
+                                let entries = dns_client.export_persisted_entries();
+                                let cf_io = Arc::clone(&cf_clone);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = cf_io.replace_all_dns_cache(&entries);
+                                }).await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         self.log_factory
             .logger("box")
             .info("sing-box started (100% pure Rust)");
@@ -895,6 +933,10 @@ impl Box {
             let _ = ob.close().await;
         }
         if let Some(ref cf) = self.cache_file {
+            if cf.store_dns_enabled() {
+                let entries = self.dns_router.client().export_persisted_entries();
+                let _ = cf.replace_all_dns_cache(&entries);
+            }
             cf.close();
         }
         Ok(())
@@ -938,9 +980,32 @@ impl Box {
         let plan = plan_hot_reload(&current, &new_options)?;
         sing_box_common::tls::apply_certificate_options(new_options.certificate.as_ref())?;
 
-        // 1. Apply dynamic log level update immediately
+        // 1. Apply dynamic log level and optional DNS disk persistence toggle immediately
         if plan.result.log_level {
             self.log_factory.set_level(plan.log_level);
+        }
+        if let Some(ref cf) = self.cache_file {
+            let new_store_dns = new_options
+                .experimental
+                .as_ref()
+                .and_then(|e| e.cache_file.as_ref())
+                .is_some_and(|c| c.store_dns);
+            if cf.store_dns_enabled() != new_store_dns {
+                cf.set_store_dns(new_store_dns);
+                let cf_io = Arc::clone(cf);
+                if new_store_dns {
+                    let entries = self.dns_router.client().export_persisted_entries();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = cf_io.replace_all_dns_cache(&entries);
+                    })
+                    .await;
+                } else {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = cf_io.clear_dns_cache();
+                    })
+                    .await;
+                }
+            }
         }
 
         // Fast path when only `log_level` (or nothing) changed
@@ -1027,11 +1092,17 @@ impl Box {
             self.registry
                 .set_default_tag(new_route.final_outbound.clone());
         }
-        if !plan.result.dns_servers.is_empty() || plan.result.dns_rules || plan.result.dns_final {
+        let old_dns = current.dns.clone().unwrap_or_default();
+        if !plan.result.dns_servers.is_empty()
+            || plan.result.dns_final
+            || old_dns.client != new_dns.client
+        {
             let ob_mgr: Arc<dyn OutboundManager> =
                 Arc::clone(&self.registry) as Arc<dyn OutboundManager>;
             self.dns_router.hot_reload(&new_dns, Some(ob_mgr))?;
-            self.dns_router.clear_cache();
+        } else if plan.result.dns_rules {
+            self.dns_router
+                .hot_reload_rules_only(&new_dns, &old_dns.rules)?;
         }
         if plan.result.route_rules || plan.result.route_final {
             self.router.hot_reload(&new_route)?;

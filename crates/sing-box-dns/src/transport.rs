@@ -452,12 +452,27 @@ async fn exchange_dns_over_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrit
 // 2. DoT (TLS) & DoH (HTTPS) DNS Transports
 // ============================================================================
 
+const DOT_IDLE_TTL: Duration = Duration::from_secs(30);
+const DOT_MAX_IDLE_CONNS: usize = 4;
+const DOH_H2_IDLE_TTL: Duration = Duration::from_secs(90);
+
+struct PooledH2Sender {
+    sender: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+    last_used: Instant,
+}
+
+enum H2SendError {
+    Transport(io::Error),
+    HttpStatus(http::StatusCode),
+}
+
 pub struct TlsDnsTransport {
     tag: String,
     dest: Socksaddr,
     dialer: Arc<dyn Dialer>,
     tls: Arc<dyn TlsClientConnector>,
     deps: Vec<String>,
+    pool: Arc<tokio::sync::Mutex<Vec<(sing::BoxStream, Instant)>>>,
 }
 
 impl TlsDnsTransport {
@@ -495,12 +510,38 @@ impl TlsDnsTransport {
             dialer,
             tls,
             deps,
+            pool: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         })
+    }
+
+    async fn pop_pooled_stream(&self) -> Option<sing::BoxStream> {
+        let mut guard = self.pool.lock().await;
+        let now = Instant::now();
+        while let Some((stream, last_used)) = guard.pop() {
+            if now.saturating_duration_since(last_used) < DOT_IDLE_TTL {
+                return Some(stream);
+            }
+        }
+        None
+    }
+
+    async fn push_pooled_stream(&self, stream: sing::BoxStream) {
+        let mut guard = self.pool.lock().await;
+        let now = Instant::now();
+        guard.retain(|(_, ts)| now.saturating_duration_since(*ts) < DOT_IDLE_TTL);
+        if guard.len() < DOT_MAX_IDLE_CONNS {
+            guard.push((stream, now));
+        }
     }
 }
 
 #[async_trait]
-impl Lifecycle for TlsDnsTransport {}
+impl Lifecycle for TlsDnsTransport {
+    async fn close(&self) -> io::Result<()> {
+        self.pool.lock().await.clear();
+        Ok(())
+    }
+}
 
 #[async_trait]
 impl DnsTransport for TlsDnsTransport {
@@ -517,9 +558,18 @@ impl DnsTransport for TlsDnsTransport {
     }
 
     async fn exchange(&self, cancel: &CancelToken, wire_query: &[u8]) -> io::Result<Vec<u8>> {
+        if let Some(mut pooled) = self.pop_pooled_stream().await {
+            if let Ok(resp) = exchange_dns_over_stream(cancel, &mut *pooled, wire_query).await {
+                self.push_pooled_stream(pooled).await;
+                return Ok(resp);
+            }
+        }
         let tcp = self.dialer.dial_stream(cancel, &self.dest).await?;
-        let mut tls_stream = self.tls.connect(cancel, tcp).await?;
-        exchange_dns_over_stream(cancel, &mut *tls_stream, wire_query).await
+        let tls_stream = self.tls.connect(cancel, tcp).await?;
+        let mut boxed: sing::BoxStream = Box::new(TlsBoxAdapter(tls_stream));
+        let resp = exchange_dns_over_stream(cancel, &mut *boxed, wire_query).await?;
+        self.push_pooled_stream(boxed).await;
+        Ok(resp)
     }
 }
 
@@ -533,6 +583,8 @@ pub struct HttpsDnsTransport {
     dialer: Arc<dyn Dialer>,
     tls: Option<Arc<dyn TlsClientConnector>>,
     deps: Vec<String>,
+    h2_pool: Arc<Mutex<Option<PooledH2Sender>>>,
+    h2_dial_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl HttpsDnsTransport {
@@ -600,12 +652,69 @@ impl HttpsDnsTransport {
             dialer,
             tls,
             deps,
+            h2_pool: Arc::new(Mutex::new(None)),
+            h2_dial_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    fn build_h2_request(&self, uri: &str, body_bytes: Bytes) -> io::Result<Request<Full<Bytes>>> {
+        let full_uri = format!("https://{}{uri}", self.host);
+        let mut rb = Request::builder()
+            .method(self.method.as_str())
+            .uri(&full_uri)
+            .header("accept", "application/dns-message")
+            .header("content-type", "application/dns-message");
+        for (k, v) in &self.headers {
+            rb = rb.header(k.as_str(), v.as_str());
+        }
+        rb.body(Full::new(body_bytes))
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn take_live_h2_sender(&self) -> Option<hyper::client::conn::http2::SendRequest<Full<Bytes>>> {
+        let mut guard = self.h2_pool.lock();
+        if let Some(entry) = guard.as_mut() {
+            if !entry.sender.is_closed()
+                && Instant::now().saturating_duration_since(entry.last_used) < DOH_H2_IDLE_TTL
+            {
+                entry.last_used = Instant::now();
+                return Some(entry.sender.clone());
+            }
+            *guard = None;
+        }
+        None
+    }
+
+    async fn send_h2_request(
+        mut sender: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+        req: Request<Full<Bytes>>,
+    ) -> Result<Vec<u8>, H2SendError> {
+        sender
+            .ready()
+            .await
+            .map_err(|e| H2SendError::Transport(io::Error::other(e.to_string())))?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| H2SendError::Transport(io::Error::other(e.to_string())))?;
+        if !resp.status().is_success() {
+            return Err(H2SendError::HttpStatus(resp.status()));
+        }
+        resp.into_body()
+            .collect()
+            .await
+            .map_err(|e| H2SendError::Transport(io::Error::other(e.to_string())))
+            .map(|collected| collected.to_bytes().to_vec())
     }
 }
 
 #[async_trait]
-impl Lifecycle for HttpsDnsTransport {}
+impl Lifecycle for HttpsDnsTransport {
+    async fn close(&self) -> io::Result<()> {
+        self.h2_pool.lock().take();
+        Ok(())
+    }
+}
 
 #[async_trait]
 impl DnsTransport for HttpsDnsTransport {
@@ -630,6 +739,54 @@ impl DnsTransport for HttpsDnsTransport {
         };
         set_wire_txid(&mut q, 0); // RFC 8484 §4.1 recommends TXID = 0
 
+        let (uri, body_bytes) = if self.method == "GET" {
+            let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&q);
+            let sep = if self.path.contains('?') { '&' } else { '?' };
+            (format!("{}{sep}dns={b64}", self.path), Bytes::new())
+        } else {
+            (self.path.clone(), Bytes::from(q))
+        };
+
+        // Fast path: reuse an already-open multiplexed HTTP/2 DoH connection (1 RTT).
+        if let Some(sender) = self.take_live_h2_sender() {
+            let req = self.build_h2_request(&uri, body_bytes.clone())?;
+            match Self::send_h2_request(sender, req).await {
+                Ok(mut resp_bytes) => {
+                    set_wire_txid(&mut resp_bytes, orig_id);
+                    return Ok(resp_bytes);
+                }
+                Err(H2SendError::HttpStatus(status)) => {
+                    return Err(io::Error::other(format!("DoH HTTP status {status}")));
+                }
+                Err(H2SendError::Transport(_)) => {
+                    let mut guard = self.h2_pool.lock();
+                    if guard.as_ref().is_some_and(|e| e.sender.is_closed()) {
+                        *guard = None;
+                    }
+                }
+            }
+        }
+
+        // Slow path: coalesce concurrent cold dials so parallel queries share one H2 handshake.
+        let dial_guard = tokio::select! {
+            _ = cancel.cancelled() => return Err(io::Error::new(io::ErrorKind::Interrupted, "DNS cancelled")),
+            g = self.h2_dial_lock.lock() => g,
+        };
+        if let Some(sender) = self.take_live_h2_sender() {
+            drop(dial_guard);
+            let req = self.build_h2_request(&uri, body_bytes.clone())?;
+            match Self::send_h2_request(sender, req).await {
+                Ok(mut resp_bytes) => {
+                    set_wire_txid(&mut resp_bytes, orig_id);
+                    return Ok(resp_bytes);
+                }
+                Err(H2SendError::HttpStatus(status)) => {
+                    return Err(io::Error::other(format!("DoH HTTP status {status}")));
+                }
+                Err(H2SendError::Transport(e)) => return Err(e),
+            }
+        }
+
         let tcp = self.dialer.dial_stream(cancel, &self.dest).await?;
         let (io_stream, use_h2): (sing::BoxStream, bool) = if let Some(ref tls) = self.tls {
             let tls_s = tls.connect(cancel, tcp).await?;
@@ -643,51 +800,41 @@ impl DnsTransport for HttpsDnsTransport {
             (tcp, false)
         };
 
-        let (uri, body_bytes) = if self.method == "GET" {
-            let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&q);
-            let sep = if self.path.contains('?') { '&' } else { '?' };
-            (format!("{}{sep}dns={b64}", self.path), Bytes::new())
-        } else {
-            (self.path.clone(), Bytes::from(q))
-        };
-
         let mut resp_bytes = if use_h2 {
-            let (mut sender, conn) =
+            let (sender, conn) =
                 hyper::client::conn::http2::handshake(TokioExecutor, TokioIo::new(io_stream))
                     .await
                     .map_err(|e| io::Error::other(e.to_string()))?;
+            let pool_ref = Arc::clone(&self.h2_pool);
             tokio::spawn(async move {
                 let _ = conn.await;
+                let mut guard = pool_ref.lock();
+                if guard.as_ref().is_some_and(|e| e.sender.is_closed()) {
+                    *guard = None;
+                }
             });
-            let full_uri = format!("https://{}{uri}", self.host);
-            let mut rb = Request::builder()
-                .method(self.method.as_str())
-                .uri(&full_uri)
-                .header("accept", "application/dns-message")
-                .header("content-type", "application/dns-message");
-            for (k, v) in &self.headers {
-                rb = rb.header(k.as_str(), v.as_str());
+            *self.h2_pool.lock() = Some(PooledH2Sender {
+                sender: sender.clone(),
+                last_used: Instant::now(),
+            });
+            drop(dial_guard);
+
+            let req = self.build_h2_request(&uri, body_bytes)?;
+            match Self::send_h2_request(sender, req).await {
+                Ok(bytes) => bytes,
+                Err(H2SendError::HttpStatus(status)) => {
+                    return Err(io::Error::other(format!("DoH HTTP status {status}")));
+                }
+                Err(H2SendError::Transport(e)) => {
+                    let mut guard = self.h2_pool.lock();
+                    if guard.as_ref().is_some_and(|entry| entry.sender.is_closed()) {
+                        *guard = None;
+                    }
+                    return Err(e);
+                }
             }
-            let req = rb
-                .body(Full::new(body_bytes))
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            let resp = sender
-                .send_request(req)
-                .await
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            if !resp.status().is_success() {
-                return Err(io::Error::other(format!(
-                    "DoH HTTP status {}",
-                    resp.status()
-                )));
-            }
-            resp.into_body()
-                .collect()
-                .await
-                .map_err(|e| io::Error::other(e.to_string()))?
-                .to_bytes()
-                .to_vec()
         } else {
+            drop(dial_guard);
             let (mut sender, conn) =
                 hyper::client::conn::http1::handshake(TokioIo::new(io_stream))
                     .await

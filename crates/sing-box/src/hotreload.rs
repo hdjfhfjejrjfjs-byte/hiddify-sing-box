@@ -75,6 +75,12 @@ fn without_reloadable_monitoring(exp: Option<&ExperimentalOptions>) -> Option<Ex
             rest.monitoring = None;
         }
     }
+    if let Some(ref mut cf) = rest.cache_file {
+        cf.store_dns = false;
+        if *cf == Default::default() {
+            rest.cache_file = None;
+        }
+    }
     if rest == ExperimentalOptions::default() {
         None
     } else {

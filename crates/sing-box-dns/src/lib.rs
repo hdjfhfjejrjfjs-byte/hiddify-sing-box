@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use ipnet::IpNet;
@@ -53,11 +54,14 @@ struct CacheKey {
     ecs: Option<IpNet>,
 }
 
-#[derive(Debug, Clone)]
+const DEFAULT_DNS_CACHE_CAPACITY: usize = 4096;
+
+#[derive(Debug)]
 struct CacheEntry {
-    message: DnsMessage,
+    message: Arc<DnsMessage>,
     expires_at: Instant,
     optimistic_until: Option<Instant>,
+    last_accessed: AtomicU64,
 }
 
 type InFlightReceiver = tokio::sync::watch::Receiver<Option<Result<DnsMessage, String>>>;
@@ -65,7 +69,9 @@ type InFlightReceiver = tokio::sync::watch::Receiver<Option<Result<DnsMessage, S
 /// Caching, deduplicating, strategy-aware DNS client (`dns.Client`).
 pub struct DnsClient {
     options: RwLock<DNSClientOptions>,
-    cache: RwLock<HashMap<CacheKey, CacheEntry>>,
+    cache: RwLock<HashMap<CacheKey, Arc<CacheEntry>>>,
+    access_seq: AtomicU64,
+    dirty: AtomicBool,
     inflight: Mutex<HashMap<CacheKey, InFlightReceiver>>,
 }
 
@@ -74,8 +80,18 @@ impl DnsClient {
         Arc::new(Self {
             options: RwLock::new(options),
             cache: RwLock::new(HashMap::new()),
+            access_seq: AtomicU64::new(1),
+            dirty: AtomicBool::new(false),
             inflight: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    fn next_access_seq(&self) -> u64 {
+        self.access_seq.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn update_options(&self, options: DNSClientOptions) {
@@ -83,7 +99,11 @@ impl DnsClient {
     }
 
     pub fn clear_cache(&self) {
-        self.cache.write().clear();
+        let mut cache = self.cache.write();
+        if !cache.is_empty() {
+            cache.clear();
+            self.dirty.store(true, Ordering::Release);
+        }
     }
 
     /// Removes only cached DNS entries whose normalized `qname` satisfies `predicate`.
@@ -91,7 +111,149 @@ impl DnsClient {
     where
         F: FnMut(&str) -> bool,
     {
-        self.cache.write().retain(|k, _| !predicate(&k.qname));
+        let mut cache = self.cache.write();
+        let before = cache.len();
+        cache.retain(|k, _| !predicate(&k.qname));
+        if cache.len() != before {
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Exports all unexpired (or still optimistic-eligible) cache entries as compact `(key, blob)`
+    /// pairs suitable for atomic disk persistence (`[expires_unix: u64 BE][opt_unix: u64 BE][wire]`).
+    pub fn export_persisted_entries(&self) -> Vec<(String, Vec<u8>)> {
+        let client_opts = self.options.read().clone();
+        if client_opts.disable_cache {
+            return Vec::new();
+        }
+        let now_inst = Instant::now();
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cache = self.cache.read();
+        let mut out = Vec::with_capacity(cache.len());
+        for (key, entry) in cache.iter() {
+            let valid = client_opts.disable_expire
+                || now_inst < entry.expires_at
+                || entry.optimistic_until.is_some_and(|u| now_inst < u);
+            if !valid {
+                continue;
+            }
+            let exp_unix = if now_inst < entry.expires_at {
+                now_unix.saturating_add(entry.expires_at.saturating_duration_since(now_inst).as_secs())
+            } else {
+                now_unix
+            };
+            let opt_unix = entry
+                .optimistic_until
+                .filter(|u| now_inst < *u)
+                .map(|u| now_unix.saturating_add(u.saturating_duration_since(now_inst).as_secs()))
+                .unwrap_or(0);
+            let wire = entry.message.encode();
+            let mut blob = Vec::with_capacity(16 + wire.len());
+            blob.extend_from_slice(&exp_unix.to_be_bytes());
+            blob.extend_from_slice(&opt_unix.to_be_bytes());
+            blob.extend_from_slice(&wire);
+
+            let ecs_str = key.ecs.map(|n| n.to_string()).unwrap_or_default();
+            let key_str = format!("{}\0{}\0{}\0{}", key.transport_tag, key.qname, key.qtype, ecs_str);
+            out.push((key_str, blob));
+        }
+        out
+    }
+
+    /// Restores persisted `(key, blob)` entries exported by `export_persisted_entries` into memory,
+    /// discarding entries whose expiration and optimistic windows have both elapsed.
+    pub fn import_persisted_entries(&self, rows: &[(String, Vec<u8>)]) -> usize {
+        if rows.is_empty() {
+            return 0;
+        }
+        let client_opts = self.options.read().clone();
+        if client_opts.disable_cache {
+            return 0;
+        }
+        let capacity = if client_opts.cache_capacity == 0 {
+            DEFAULT_DNS_CACHE_CAPACITY
+        } else {
+            client_opts.cache_capacity as usize
+        };
+        let now_inst = Instant::now();
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut cache = self.cache.write();
+        let mut imported = 0usize;
+        for (raw_key, blob) in rows {
+            if cache.len() >= capacity {
+                break;
+            }
+            if blob.len() <= 16 {
+                continue;
+            }
+            let exp_unix = u64::from_be_bytes(blob[0..8].try_into().unwrap());
+            let opt_unix = u64::from_be_bytes(blob[8..16].try_into().unwrap());
+            if !client_opts.disable_expire && exp_unix <= now_unix && opt_unix <= now_unix {
+                continue;
+            }
+            let mut parts = raw_key.splitn(4, '\0');
+            let (Some(transport_tag), Some(qname), Some(qtype_str), Some(ecs_str)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Ok(qtype) = qtype_str.parse::<u16>() else {
+                continue;
+            };
+            let ecs = if ecs_str.is_empty() {
+                None
+            } else {
+                match ecs_str.parse::<IpNet>() {
+                    Ok(net) => Some(net),
+                    Err(_) => continue,
+                }
+            };
+            let Ok(decoded) = DnsMessage::decode(&blob[16..]) else {
+                continue;
+            };
+            let norm_qname = normalize_fqdn(qname);
+            if norm_qname.is_empty() {
+                continue;
+            }
+            let key = CacheKey {
+                transport_tag: if client_opts.independent_cache {
+                    transport_tag.to_string()
+                } else {
+                    String::new()
+                },
+                qname: norm_qname,
+                qtype,
+                ecs,
+            };
+            if cache.contains_key(&key) {
+                continue;
+            }
+            let expires_at = now_inst + Duration::from_secs(exp_unix.saturating_sub(now_unix));
+            let optimistic_until = if opt_unix > now_unix {
+                Some(now_inst + Duration::from_secs(opt_unix - now_unix))
+            } else {
+                None
+            };
+            let seq = self.next_access_seq();
+            cache.insert(
+                key,
+                Arc::new(CacheEntry {
+                    message: Arc::new(decoded),
+                    expires_at,
+                    optimistic_until,
+                    last_accessed: AtomicU64::new(seq),
+                }),
+            );
+            imported += 1;
+        }
+        imported
     }
 
     /// Non-blocking zero-I/O read of currently cached A/AAAA IP answers for `raw_domain`.
@@ -202,8 +364,11 @@ impl DnsClient {
             let now = Instant::now();
             let cached_hit = self.cache.read().get(&key).cloned();
             if let Some(entry) = cached_hit {
+                entry
+                    .last_accessed
+                    .store(self.next_access_seq(), Ordering::Relaxed);
                 if client_opts.disable_expire || now < entry.expires_at {
-                    let mut resp = entry.message;
+                    let mut resp = (*entry.message).clone();
                     resp.id = query.id;
                     if let Some(rttl) = opts.rewrite_ttl {
                         resp.rewrite_ttl(rttl);
@@ -213,15 +378,27 @@ impl DnsClient {
                 if !opts.disable_optimistic_cache
                     && entry.optimistic_until.is_some_and(|u| now < u)
                 {
-                    let this = Arc::clone(self);
-                    let tr = Arc::clone(transport);
-                    let bg_query = query.clone();
-                    let bg_opts = opts.clone();
-                    tokio::spawn(async move {
-                        let tok = CancelToken::new();
-                        let _ = this.fetch_and_store(&tok, &tr, &bg_query, &bg_opts, ecs).await;
-                    });
-                    let mut resp = entry.message;
+                    let mut inflight = self.inflight.lock();
+                    if !inflight.contains_key(&key) {
+                        let (tx, rx) = tokio::sync::watch::channel(None);
+                        inflight.insert(key.clone(), rx);
+                        drop(inflight);
+                        let this = Arc::clone(self);
+                        let tr = Arc::clone(transport);
+                        let bg_query = query.clone();
+                        let bg_opts = opts.clone();
+                        let bg_key = key.clone();
+                        tokio::spawn(async move {
+                            let tok = CancelToken::new();
+                            let res = this
+                                .fetch_and_store(&tok, &tr, &bg_query, &bg_opts, ecs)
+                                .await;
+                            let broadcast = res.map_err(|e| e.to_string());
+                            let _ = tx.send(Some(broadcast));
+                            this.inflight.lock().remove(&bg_key);
+                        });
+                    }
+                    let mut resp = (*entry.message).clone();
                     resp.id = query.id;
                     resp.rewrite_ttl(opts.rewrite_ttl.unwrap_or(1));
                     return Ok(resp);
@@ -328,7 +505,7 @@ impl DnsClient {
                     }
                 });
                 let capacity = if client_opts.cache_capacity == 0 {
-                    1024usize
+                    DEFAULT_DNS_CACHE_CAPACITY
                 } else {
                     client_opts.cache_capacity as usize
                 };
@@ -343,20 +520,37 @@ impl DnsClient {
                     qtype: q.qtype,
                     ecs,
                 };
+                let access_seq = self.next_access_seq();
                 let mut cache = self.cache.write();
                 if cache.len() >= capacity && !cache.contains_key(&key) {
-                    if let Some(evict_key) = cache.keys().next().cloned() {
-                        cache.remove(&evict_key);
+                    if !client_opts.disable_expire {
+                        cache.retain(|_, existing| {
+                            now < existing.expires_at
+                                || existing.optimistic_until.is_some_and(|u| now < u)
+                        });
+                    }
+                    if cache.len() >= capacity {
+                        if let Some(evict_key) = cache
+                            .iter()
+                            .min_by_key(|(_, existing)| {
+                                existing.last_accessed.load(Ordering::Relaxed)
+                            })
+                            .map(|(k, _)| k.clone())
+                        {
+                            cache.remove(&evict_key);
+                        }
                     }
                 }
                 cache.insert(
                     key,
-                    CacheEntry {
-                        message: decoded.clone(),
+                    Arc::new(CacheEntry {
+                        message: Arc::new(decoded.clone()),
                         expires_at,
                         optimistic_until,
-                    },
+                        last_accessed: AtomicU64::new(access_seq),
+                    }),
                 );
+                self.dirty.store(true, Ordering::Release);
             }
         }
 
@@ -894,6 +1088,44 @@ impl DnsRouter {
             final_server: options.final_server.clone(),
             reverse_mapping: options.reverse_mapping,
         };
+        Ok(())
+    }
+
+    /// Hot-reloads ONLY DNS routing rules while keeping pooled upstream transports and unaffected
+    /// cache entries intact. Falls back to clearing the full cache if any changed rule uses
+    /// non-domain matchers (`rule_set`, `domain_keyword`, `domain_regex`, logical rules, etc.).
+    pub fn hot_reload_rules_only(
+        &self,
+        options: &DNSOptions,
+        old_rules: &[DNSRule],
+    ) -> Result<(), String> {
+        let mut compiled_rules = Vec::with_capacity(options.rules.len());
+        for r in &options.rules {
+            compiled_rules.push(CompiledDnsRule::compile(r)?);
+        }
+        *self.state.write() = DnsRouterState {
+            rules: compiled_rules,
+            final_server: options.final_server.clone(),
+            reverse_mapping: options.reverse_mapping,
+        };
+
+        match diff_pure_domain_dns_rules(old_rules, &options.rules) {
+            Some((exact_domains, suffix_domains)) => {
+                if !exact_domains.is_empty() || !suffix_domains.is_empty() {
+                    self.client.invalidate_domains(|qname| {
+                        let norm = normalize_fqdn(qname);
+                        exact_domains.iter().any(|d| d == &norm)
+                            || suffix_domains.iter().any(|suf| {
+                                norm == *suf
+                                    || (norm.len() > suf.len()
+                                        && norm.ends_with(suf.as_str())
+                                        && norm.as_bytes()[norm.len() - suf.len() - 1] == b'.')
+                            })
+                    });
+                }
+            }
+            None => self.client.clear_cache(),
+        }
         Ok(())
     }
 
@@ -1441,6 +1673,65 @@ fn parse_predefined_rr(default_name: &str, line: &str) -> Option<DnsRecord> {
     None
 }
 
+fn extract_pure_domain_matchers(rule: &DNSRule) -> Option<(Vec<String>, Vec<String>)> {
+    let DNSRule::Default { rule: raw, .. } = rule else {
+        return None;
+    };
+    if raw.invert || (raw.domain.is_empty() && raw.domain_suffix.is_empty()) {
+        return None;
+    }
+    let mut stripped = (**raw).clone();
+    stripped.domain = Default::default();
+    stripped.domain_suffix = Default::default();
+    if stripped != RawDefaultDNSRule::default() {
+        return None;
+    }
+    let exact = raw
+        .domain
+        .iter()
+        .map(|d| normalize_fqdn(d))
+        .filter(|d| !d.is_empty())
+        .collect();
+    let suffix = raw
+        .domain_suffix
+        .iter()
+        .map(|d| normalize_fqdn(d.trim_start_matches('.')))
+        .filter(|d| !d.is_empty())
+        .collect();
+    Some((exact, suffix))
+}
+
+/// Computes the exact set of `(exact_domains, suffix_domains)` affected by a DNS rule slice edit.
+/// Returns `None` if any added, removed, or reordered rule uses non-domain matchers so callers can
+/// safely fall back to clearing the full cache.
+fn diff_pure_domain_dns_rules(
+    old_rules: &[DNSRule],
+    new_rules: &[DNSRule],
+) -> Option<(Vec<String>, Vec<String>)> {
+    let mut prefix = 0usize;
+    let min_len = old_rules.len().min(new_rules.len());
+    while prefix < min_len && old_rules[prefix] == new_rules[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (min_len - prefix)
+        && old_rules[old_rules.len() - 1 - suffix] == new_rules[new_rules.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_changed = &old_rules[prefix..old_rules.len() - suffix];
+    let new_changed = &new_rules[prefix..new_rules.len() - suffix];
+    let mut exact = Vec::new();
+    let mut suffixes = Vec::new();
+    for rule in old_changed.iter().chain(new_changed.iter()) {
+        let (e, s) = extract_pure_domain_matchers(rule)?;
+        exact.extend(e);
+        suffixes.extend(s);
+    }
+    Some((exact, suffixes))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1832,5 +2123,186 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all_sub.rcode, RCODE_REFUSED);
+    }
+
+    #[tokio::test]
+    async fn lru_eviction_preserves_hot_domain_and_evicts_least_recently_used() {
+        let server = Arc::new(MockDnsServer {
+            tag: "upstream".to_string(),
+            calls: AtomicUsize::new(0),
+            handler: Box::new(|q| {
+                Ok(build_fixed_response(
+                    q,
+                    &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))],
+                    300,
+                ))
+            }),
+        });
+        let transport: Arc<dyn DnsTransport> = server.clone();
+
+        let client = DnsClient::new(DNSClientOptions {
+            cache_capacity: 2,
+            ..Default::default()
+        });
+        let tok = CancelToken::new();
+        let opts = DnsQueryOptions::default();
+
+        // Populate a.test then b.test (cache full at 2).
+        let _ = client
+            .exchange(&tok, &transport, &DnsMessage::new_query("a.test", QTYPE_A), &opts)
+            .await
+            .unwrap();
+        let _ = client
+            .exchange(&tok, &transport, &DnsMessage::new_query("b.test", QTYPE_A), &opts)
+            .await
+            .unwrap();
+        assert_eq!(server.calls.load(Ordering::Relaxed), 2);
+
+        // Touch a.test so b.test becomes the least-recently-used entry.
+        let _ = client
+            .exchange(&tok, &transport, &DnsMessage::new_query("a.test", QTYPE_A), &opts)
+            .await
+            .unwrap();
+        assert_eq!(server.calls.load(Ordering::Relaxed), 2);
+
+        // Inserting c.test MUST evict b.test, NOT hot a.test.
+        let _ = client
+            .exchange(&tok, &transport, &DnsMessage::new_query("c.test", QTYPE_A), &opts)
+            .await
+            .unwrap();
+        assert_eq!(server.calls.load(Ordering::Relaxed), 3);
+
+        let _ = client
+            .exchange(&tok, &transport, &DnsMessage::new_query("a.test", QTYPE_A), &opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            server.calls.load(Ordering::Relaxed),
+            3,
+            "hot domain a.test must remain cached"
+        );
+
+        let _ = client
+            .exchange(&tok, &transport, &DnsMessage::new_query("b.test", QTYPE_A), &opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            server.calls.load(Ordering::Relaxed),
+            4,
+            "cold domain b.test must have been evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn hot_reload_rules_only_invalidates_changed_domains_without_flushing_unrelated_cache() {
+        let dns_json_before = r#"{
+            "servers": [
+                {
+                    "type": "hosts",
+                    "tag": "hosts-main",
+                    "predefined": {
+                        "keep.test": "203.0.113.10",
+                        "target.test": "203.0.113.20"
+                    }
+                }
+            ],
+            "rules": [],
+            "final": "hosts-main"
+        }"#;
+        let opts_before: DNSOptions = serde_json::from_str(dns_json_before).unwrap();
+        let log_factory =
+            ObservableLogFactory::new_in_memory(sing_box_common::log::LogLevel::Warn);
+        let router =
+            DnsRouter::from_options(&opts_before, None, None, log_factory.logger("dns")).unwrap();
+        let tok = CancelToken::new();
+
+        // Warm both keep.test and target.test into DnsClient cache.
+        let _ = router
+            .exchange(&tok, &DnsMessage::new_query("keep.test", QTYPE_A), InboundContext::default())
+            .await
+            .unwrap();
+        let _ = router
+            .exchange(&tok, &DnsMessage::new_query("target.test", QTYPE_A), InboundContext::default())
+            .await
+            .unwrap();
+        assert_eq!(router.peek_cached_ips("keep.test").len(), 1);
+        assert_eq!(router.peek_cached_ips("target.test").len(), 1);
+
+        // Add a pure domain_suffix rule for target.test -> only target.test should be evicted.
+        let dns_json_after = r#"{
+            "servers": [
+                {
+                    "type": "hosts",
+                    "tag": "hosts-main",
+                    "predefined": {
+                        "keep.test": "203.0.113.10",
+                        "target.test": "203.0.113.20"
+                    }
+                }
+            ],
+            "rules": [
+                {
+                    "domain_suffix": ["target.test"],
+                    "action": "predefined",
+                    "rcode": "REFUSED"
+                }
+            ],
+            "final": "hosts-main"
+        }"#;
+        let opts_after: DNSOptions = serde_json::from_str(dns_json_after).unwrap();
+        router
+            .hot_reload_rules_only(&opts_after, &opts_before.rules)
+            .unwrap();
+
+        assert_eq!(
+            router.peek_cached_ips("keep.test").len(),
+            1,
+            "unrelated cached domain must survive pure-domain rule reload"
+        );
+        assert!(
+            router.peek_cached_ips("target.test").is_empty(),
+            "changed domain must be evicted immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_dns_cache_roundtrip_restores_live_entries_without_upstream_query() {
+        let server = Arc::new(MockDnsServer {
+            tag: "upstream".to_string(),
+            calls: AtomicUsize::new(0),
+            handler: Box::new(|q| {
+                Ok(build_fixed_response(
+                    q,
+                    &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))],
+                    300,
+                ))
+            }),
+        });
+        let transport: Arc<dyn DnsTransport> = server.clone();
+
+        let client1 = DnsClient::new(DNSClientOptions::default());
+        let tok = CancelToken::new();
+        let opts = DnsQueryOptions::default();
+
+        let _ = client1
+            .exchange(&tok, &transport, &DnsMessage::new_query("persisted.test", QTYPE_A), &opts)
+            .await
+            .unwrap();
+        assert!(client1.take_dirty());
+        assert!(!client1.take_dirty());
+
+        let snapshot = client1.export_persisted_entries();
+        assert_eq!(snapshot.len(), 1);
+
+        // Fresh DnsClient simulating app restart restores the entry and serves it in 0 upstream calls
+        let client2 = DnsClient::new(DNSClientOptions::default());
+        assert_eq!(client2.import_persisted_entries(&snapshot), 1);
+
+        let resp = client2
+            .exchange(&tok, &transport, &DnsMessage::new_query("persisted.test", QTYPE_A), &opts)
+            .await
+            .unwrap();
+        assert_eq!(resp.answer_ips(), vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]);
+        assert_eq!(server.calls.load(Ordering::Relaxed), 1);
     }
 }

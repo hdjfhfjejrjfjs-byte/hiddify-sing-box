@@ -6,11 +6,12 @@ use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
-use redb::{Database, TableDefinition};
+use redb::{Database, ReadableTable, TableDefinition};
 use sing_box_option::CacheFileOptions;
 
 static OPEN_CACHE_DBS: OnceLock<Mutex<HashMap<PathBuf, Weak<Database>>>> = OnceLock::new();
@@ -48,7 +49,7 @@ pub struct CacheFile {
     path: PathBuf,
     cache_id: String,
     store_fakeip: bool,
-    store_dns: bool,
+    store_dns: AtomicBool,
     store_rdrc: bool,
     store_warp: bool,
     store_masque: bool,
@@ -128,7 +129,7 @@ impl CacheFile {
             path,
             cache_id: opts.cache_id.clone(),
             store_fakeip: opts.store_fakeip,
-            store_dns: opts.store_dns,
+            store_dns: AtomicBool::new(opts.store_dns),
             store_rdrc: opts.store_rdrc,
             store_warp: opts.store_warp_config.unwrap_or(true),
             store_masque: opts.store_masque_config.unwrap_or(true),
@@ -346,8 +347,16 @@ impl CacheFile {
         wtxn.commit().map_err(|e| io::Error::other(e.to_string()))
     }
 
+    pub fn store_dns_enabled(&self) -> bool {
+        self.store_dns.load(Ordering::Acquire)
+    }
+
+    pub fn set_store_dns(&self, enabled: bool) {
+        self.store_dns.store(enabled, Ordering::Release);
+    }
+
     pub fn load_dns_cache(&self, key: &str) -> Option<Vec<u8>> {
-        if !self.store_dns {
+        if !self.store_dns_enabled() {
             return None;
         }
         let k = self.scoped_key(key);
@@ -358,7 +367,7 @@ impl CacheFile {
     }
 
     pub fn save_dns_cache(&self, key: &str, wire: &[u8]) -> io::Result<()> {
-        if !self.store_dns {
+        if !self.store_dns_enabled() {
             return Ok(());
         }
         let k = self.scoped_key(key);
@@ -372,6 +381,115 @@ impl CacheFile {
                 .map_err(|e| io::Error::other(e.to_string()))?;
             tbl.insert(k.as_str(), wire)
                 .map_err(|e| io::Error::other(e.to_string()))?;
+        }
+        wtxn.commit().map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    /// Loads all persisted DNS cache entries scoped to this `CacheFile`'s `cache_id`.
+    pub fn load_all_dns_cache(&self) -> Vec<(String, Vec<u8>)> {
+        if !self.store_dns_enabled() {
+            return Vec::new();
+        }
+        let Ok(db) = self.db_handle() else {
+            return Vec::new();
+        };
+        let Ok(rtxn) = db.begin_read() else {
+            return Vec::new();
+        };
+        let Ok(tbl) = rtxn.open_table(TABLE_DNS_CACHE) else {
+            return Vec::new();
+        };
+        let Ok(iter) = tbl.iter() else {
+            return Vec::new();
+        };
+        let prefix = if self.cache_id.is_empty() {
+            None
+        } else {
+            Some(format!("{}:", self.cache_id))
+        };
+        let mut out = Vec::new();
+        for entry in iter.flatten() {
+            let full_key = entry.0.value();
+            let raw_key = match &prefix {
+                Some(p) => match full_key.strip_prefix(p.as_str()) {
+                    Some(rest) => rest.to_string(),
+                    None => continue,
+                },
+                None => full_key.to_string(),
+            };
+            out.push((raw_key, entry.1.value().to_vec()));
+        }
+        out
+    }
+
+    /// Atomically replaces all scoped DNS cache rows in one single `redb` write transaction.
+    pub fn replace_all_dns_cache(&self, entries: &[(String, Vec<u8>)]) -> io::Result<()> {
+        if !self.store_dns_enabled() {
+            return Ok(());
+        }
+        let db = self.db_handle()?;
+        let wtxn = db
+            .begin_write()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        {
+            let mut tbl = wtxn
+                .open_table(TABLE_DNS_CACHE)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let prefix = if self.cache_id.is_empty() {
+                None
+            } else {
+                Some(format!("{}:", self.cache_id))
+            };
+            let existing_keys: Vec<String> = tbl
+                .iter()
+                .map_err(|e| io::Error::other(e.to_string()))?
+                .flatten()
+                .map(|(k, _)| k.value().to_string())
+                .filter(|k| match &prefix {
+                    Some(p) => k.starts_with(p.as_str()),
+                    None => true,
+                })
+                .collect();
+            for k in existing_keys {
+                let _ = tbl.remove(k.as_str());
+            }
+            for (raw_key, blob) in entries {
+                let scoped = self.scoped_key(raw_key);
+                tbl.insert(scoped.as_str(), blob.as_slice())
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+            }
+        }
+        wtxn.commit().map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    /// Removes all persisted DNS cache rows scoped to this `CacheFile` (called when persistence is disabled).
+    pub fn clear_dns_cache(&self) -> io::Result<()> {
+        let db = self.db_handle()?;
+        let wtxn = db
+            .begin_write()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        {
+            let mut tbl = wtxn
+                .open_table(TABLE_DNS_CACHE)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let prefix = if self.cache_id.is_empty() {
+                None
+            } else {
+                Some(format!("{}:", self.cache_id))
+            };
+            let existing_keys: Vec<String> = tbl
+                .iter()
+                .map_err(|e| io::Error::other(e.to_string()))?
+                .flatten()
+                .map(|(k, _)| k.value().to_string())
+                .filter(|k| match &prefix {
+                    Some(p) => k.starts_with(p.as_str()),
+                    None => true,
+                })
+                .collect();
+            for k in existing_keys {
+                let _ = tbl.remove(k.as_str());
+            }
         }
         wtxn.commit().map_err(|e| io::Error::other(e.to_string()))
     }
